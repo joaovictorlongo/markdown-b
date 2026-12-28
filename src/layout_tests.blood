@@ -1,0 +1,96 @@
+namespace markdown_b.layout_tests
+
+priv fn has_syntax_seg(bl: markdown_b.BlockLayout) -> bool {
+    let i: u64 = 0u64
+    while i < bl.lines.len() {
+        let vl = bl.lines[i]
+        let j: u64 = 0u64
+        while j < vl.segments.len() {
+            if vl.segments[j].style == .Syntax { return true }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "active vs inactive block toggles syntax visibility and width" {
+    provide { ui.WindowHost } {
+        let doc = markdown_b.Document.from_markdown("Hello **bold**\n\nsecond\n")
+        let layouts: Vec<markdown_b.BlockLayout> = []
+        let _ = markdown_b.sync_layouts(doc, mut layouts, 600.0, 0u64)
+        assert has_syntax_seg(layouts[0u64])
+        let active_end = layouts[0u64].xs[layouts[0u64].xs.len() - 1u64]
+
+        doc.selection = markdown_b.Selection.collapsed(markdown_b.DocPos { block: 1u64, offset: 0u64 })
+        let _ = markdown_b.sync_layouts(doc, mut layouts, 600.0, 0u64)
+        assert !has_syntax_seg(layouts[0u64])
+        let inactive_end = layouts[0u64].xs[layouts[0u64].xs.len() - 1u64]
+        assert inactive_end < active_end
+    }
+}
+
+test "long line wraps, vertical navigation preserves preferred_x, and line_edge works" {
+    provide { ui.WindowHost } {
+        let long_text = "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12"
+        let doc = markdown_b.Document.from_markdown(long_text)
+        let layouts: Vec<markdown_b.BlockLayout> = []
+        let total = markdown_b.sync_layouts(doc, mut layouts, 220.0, 0u64)
+        assert layouts[0u64].lines.len() >= 2u64
+        assert total > markdown_b.PAGE_TOP_PAD + markdown_b.PAGE_BOTTOM_PAD
+
+        let start_pos = markdown_b.DocPos { block: 0u64, offset: 12u64 }
+        let (cx, cy0, lh) = markdown_b.caret_rect(layouts, start_pos)
+        let down_pos = markdown_b.move_vertical(doc, layouts, start_pos, true, cx)
+        let (_, cy1, _) = markdown_b.caret_rect(layouts, down_pos)
+        assert cy1 > cy0
+        assert cy1 - cy0 == lh
+
+        let up_pos = markdown_b.move_vertical(doc, layouts, down_pos, false, cx)
+        let (_, cy2, _) = markdown_b.caret_rect(layouts, up_pos)
+        assert cy2 == cy0
+
+        let le = markdown_b.line_edge(layouts, start_pos, true)
+        assert le.offset == layouts[0u64].lines[0u64].end
+        let ls = markdown_b.line_edge(layouts, start_pos, false)
+        assert ls.offset == 0u64
+    }
+}
+
+test "hit_test detects task checkbox vs text and clamps outside bounds" {
+    provide { ui.WindowHost } {
+        let doc = markdown_b.Document.from_markdown("- [ ] check me\n\nplain\n")
+        let layouts: Vec<markdown_b.BlockLayout> = []
+        let _ = markdown_b.sync_layouts(doc, mut layouts, 500.0, 0u64)
+
+        let cb_hit = markdown_b.hit_test(doc, layouts, 8.0, layouts[0u64].y + layouts[0u64].text_y + 10.0)
+        assert cb_hit == .TaskCheckbox { block: 0u64 }
+
+        let txt_hit = markdown_b.hit_test(doc, layouts, 60.0, layouts[0u64].y + layouts[0u64].text_y + 10.0)
+        assert txt_hit is .Pos { pos } && pos.block == 0u64 && pos.offset > 0u64
+
+        let above = markdown_b.hit_test(doc, layouts, 0.0, 0.0)
+        assert above == .Pos { pos: markdown_b.DocPos { block: 0u64, offset: 0u64 } }
+
+        let below = markdown_b.hit_test(doc, layouts, 0.0, 9999.0)
+        assert below == .Pos { pos: markdown_b.DocPos { block: 1u64, offset: 5u64 } }
+    }
+}
+
+test "ensure_caret_visible scrolls down and clamps properly" {
+    provide { ui.WindowHost } {
+        let md: str = ""
+        let i: u64 = 0u64
+        while i < 40u64 {
+            md.push("line $i\n\n")
+            i += 1u64
+        }
+        let doc = markdown_b.Document.from_markdown(md)
+        let layouts: Vec<markdown_b.BlockLayout> = []
+        let total = markdown_b.sync_layouts(doc, mut layouts, 600.0, 0u64)
+        let scroll_y: f32 = 0.0
+        markdown_b.ensure_caret_visible(layouts, markdown_b.DocPos { block: 39u64, offset: 0u64 }, 300.0, total, mut scroll_y)
+        assert scroll_y > 0.0
+        assert scroll_y <= total - 300.0
+    }
+}

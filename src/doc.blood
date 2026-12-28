@@ -1,0 +1,1358 @@
+/// Pure Markdown block document model, parser/serializer, undo stack, and live formatting engine.
+namespace markdown_b
+
+const MAX_UNDO: u64 = 128u64
+const UNDO_GROUP_NS: u64 = 600_000_000u64
+
+@derive(Eq, Show)
+pub enum BlockKind {
+    Paragraph
+    Heading { level: u8 }
+    BulletItem
+    OrderedItem
+    TaskItem { done: bool }
+    Quote
+    CodeBlock { lang: str }
+    Rule
+}
+
+@derive(Eq, Show)
+pub struct Block {
+    pub kind: BlockKind
+    pub text: str
+    pub rev: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct DocPos {
+    pub block: u64
+    pub offset: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub anchor: DocPos
+    pub caret: DocPos
+}
+
+@derive(Copy, Eq, Show)
+pub enum MoveDir {
+    Left
+    Right
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditGroup {
+    None
+    Typing
+    Backspace
+    Delete
+}
+
+pub struct UndoSnapshot {
+    pub blocks: Vec<Block>
+    pub selection: Selection
+}
+
+pub struct Document {
+    pub blocks: Vec<Block>
+    pub selection: Selection
+    pub undo_stack: Vec<UndoSnapshot>
+    pub redo_stack: Vec<UndoSnapshot>
+    pub next_rev: u64
+    pub dirty: bool
+    pub last_edit_kind: EditGroup
+    pub last_edit_ns: u64
+}
+
+pub fn DocPos.cmp(a: DocPos, b: DocPos) -> i32 {
+    if a.block < b.block { -1i32 }
+    else if a.block > b.block { 1i32 }
+    else if a.offset < b.offset { -1i32 }
+    else if a.offset > b.offset { 1i32 }
+    else { 0i32 }
+}
+
+pub fn DocPos.lt(a: DocPos, b: DocPos) -> bool {
+    DocPos.cmp(a, b) < 0i32
+}
+
+pub fn Selection.collapsed(pos: DocPos) -> Selection {
+    Selection { anchor: pos, caret: pos }
+}
+
+pub fn Selection.is_empty(s: Selection) -> bool {
+    s.anchor == s.caret
+}
+
+pub fn Selection.ordered(s: Selection) -> (DocPos, DocPos) {
+    if DocPos.lt(s.caret, s.anchor) { (s.caret, s.anchor) } else { (s.anchor, s.caret) }
+}
+
+priv fn kind_is_code(k: BlockKind) -> bool {
+    k is .CodeBlock { .. }
+}
+
+priv fn kind_is_rule(k: BlockKind) -> bool {
+    k is .Rule
+}
+
+priv fn same_tight_run(a: BlockKind, b: BlockKind) -> bool {
+    match (a, b) {
+        (.BulletItem, .BulletItem) => true
+        (.OrderedItem, .OrderedItem) => true
+        (.TaskItem { .. }, .TaskItem { .. }) => true
+        (.Quote, .Quote) => true
+        _ => false
+    }
+}
+
+priv fn snap_offset(text: str, off: u64) -> u64 {
+    let bytes: [u8] = text
+    let clamped = if off > bytes.len() { bytes.len() } else { off }
+    ui.snap_utf8_cluster(bytes, 0u64, bytes.len(), clamped)
+}
+
+priv fn splice_str(s: str, lo: u64, hi: u64, ins: str) -> str {
+    let n = s.len()
+    let a = snap_offset(s, lo)
+    let b = snap_offset(s, if hi < a { a } else { hi })
+    let out: str = ""
+    std.text.reserve(mut out, n - (b - a) + ins.len())
+    if a > 0u64 { out.push(s[0u64..a]) }
+    if !ins.is_empty() { out.push(ins) }
+    if b < n { out.push(s[b..n]) }
+    out
+}
+
+priv fn normalize_newlines(s: str) -> str {
+    if !s.contains("\r") { return s.clone() }
+    let out: str = ""
+    let n = s.len()
+    std.text.reserve(mut out, n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\r' {
+            out.push("\n")
+            if i + 1u64 < n && s.byte(i + 1u64) == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        let next = i + 1u64
+        while next < n && s.byte(next) != '\r' {
+            next += 1u64
+        }
+        out.push(s[i..next])
+        i = next
+    }
+    out
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_rule_line(line: str) -> bool {
+    let t = line.trim()
+    let n = t.len()
+    if n < 3u64 { return false }
+    let ch = t.byte(0u64)
+    if ch != '-' && ch != '*' && ch != '_' { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if t.byte(i) != ch { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_fence_open(line: str) -> Option<(u8, u64, str)> {
+    let t = line.trim()
+    let n = t.len()
+    if n < 3u64 { return .None }
+    let ch = t.byte(0u64)
+    if ch != '`' && ch != '~' { return .None }
+    let count: u64 = 0u64
+    while count < n && t.byte(count) == ch {
+        count += 1u64
+    }
+    if count < 3u64 { return .None }
+    let lang = t[count..n].trim()
+    if ch == '`' && lang.contains("`") { return .None }
+    .Some((ch, count, lang.clone()))
+}
+
+priv fn is_fence_close(line: str, ch: u8, min_count: u64) -> bool {
+    let t = line.trim()
+    let n = t.len()
+    let count: u64 = 0u64
+    while count < n && t.byte(count) == ch {
+        count += 1u64
+    }
+    count >= min_count && count == n
+}
+
+priv fn parse_heading_prefix(line: str) -> Option<(u8, u64)> {
+    let n = line.len()
+    let hashes: u64 = 0u64
+    while hashes < n && line.byte(hashes) == '#' {
+        hashes += 1u64
+    }
+    if hashes >= 1u64 && hashes < n && line.byte(hashes) == ' ' {
+        let lvl: u8 = if hashes >= 3u64 { 3u8 } else { hashes.to_u8() }
+        return .Some((lvl, hashes + 1u64))
+    }
+    .None
+}
+
+priv fn parse_ordered_prefix(line: str) -> Option<u64> {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n && is_ascii_digit(line.byte(i)) {
+        i += 1u64
+    }
+    if i >= 1u64 && i + 1u64 < n && line.byte(i) == '.' && line.byte(i + 1u64) == ' ' {
+        return .Some(i + 2u64)
+    }
+    .None
+}
+
+priv fn hard_line_bounds(text: str, off: u64) -> (u64, u64) {
+    let n = text.len()
+    let pos = if off > n { n } else { off }
+    let start = pos
+    while start > 0u64 && text.byte(start - 1u64) != '\n' {
+        start -= 1u64
+    }
+    let end = pos
+    while end < n && text.byte(end) != '\n' {
+        end += 1u64
+    }
+    (start, end)
+}
+
+priv fn leading_spaces(text: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && text.byte(i) == ' ' {
+        i += 1u64
+    }
+    i - start
+}
+
+priv fn make_spaces(count: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < count {
+        out.push(" ")
+        i += 1u64
+    }
+    out
+}
+
+priv fn alloc_rev(mut doc: Document) -> u64 {
+    let r = doc.next_rev
+    doc.next_rev += 1u64
+    r
+}
+
+priv fn clone_blocks(blocks: Vec<Block>) -> Vec<Block> {
+    let out: Vec<Block> = Vec.with_capacity<Block>(blocks.len())
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        out.push(blocks[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_undo(mut doc: Document, group: EditGroup, now_ns: u64) {
+    let can_coalesce = !(group is .None)
+        && doc.last_edit_kind == group
+        && doc.selection.is_empty()
+        && doc.undo_stack.len() > 0u64
+        && now_ns >= doc.last_edit_ns
+        && now_ns - doc.last_edit_ns <= UNDO_GROUP_NS
+    doc.last_edit_kind = group
+    doc.last_edit_ns = now_ns
+    doc.redo_stack.clear()
+    if can_coalesce { return }
+    if doc.undo_stack.len() >= MAX_UNDO {
+        let _ = try { Option<UndoSnapshot>.Some(doc.undo_stack.remove(0u64)?) } catch { std.NotFound {} => .None }
+    }
+    doc.undo_stack.push(UndoSnapshot {
+        blocks: clone_blocks(doc.blocks)
+        selection: doc.selection
+    })
+}
+
+priv fn force_push_undo(mut doc: Document) {
+    doc.last_edit_kind = .None
+    doc.last_edit_ns = 0u64
+    doc.redo_stack.clear()
+    if doc.undo_stack.len() >= MAX_UNDO {
+        let _ = try { Option<UndoSnapshot>.Some(doc.undo_stack.remove(0u64)?) } catch { std.NotFound {} => .None }
+    }
+    doc.undo_stack.push(UndoSnapshot {
+        blocks: clone_blocks(doc.blocks)
+        selection: doc.selection
+    })
+}
+
+priv fn set_block_text(mut doc: Document, idx: u64, move text: str) {
+    let r = alloc_rev(mut doc)
+    doc.blocks[idx].text = move text
+    doc.blocks[idx].rev = r
+}
+
+priv fn set_block_kind(mut doc: Document, idx: u64, move kind: BlockKind) {
+    let r = alloc_rev(mut doc)
+    doc.blocks[idx].kind = move kind
+    doc.blocks[idx].rev = r
+}
+
+priv fn ensure_invariants(mut doc: Document) {
+    if doc.blocks.is_empty() {
+        let r = alloc_rev(mut doc)
+        doc.blocks.push(Block { kind: .Paragraph, text: "", rev: r })
+    }
+    let last_b = doc.blocks.len() - 1u64
+    let a_b = if doc.selection.anchor.block > last_b { last_b } else { doc.selection.anchor.block }
+    let c_b = if doc.selection.caret.block > last_b { last_b } else { doc.selection.caret.block }
+    let a_o = snap_offset(doc.blocks[a_b].text, doc.selection.anchor.offset)
+    let c_o = snap_offset(doc.blocks[c_b].text, doc.selection.caret.offset)
+    doc.selection = Selection {
+        anchor: DocPos { block: a_b, offset: a_o }
+        caret: DocPos { block: c_b, offset: c_o }
+    }
+}
+
+priv fn push_block(mut blocks: Vec<Block>, next_rev: u64, move kind: BlockKind, move text: str) -> u64 {
+    blocks.push(Block { kind: move kind, text: move text, rev: next_rev })
+    next_rev + 1u64
+}
+
+priv fn insert_block_at(mut doc: Document, idx: u64, move kind: BlockKind, move text: str) {
+    let r = alloc_rev(mut doc)
+    let clamped = if idx > doc.blocks.len() { doc.blocks.len() } else { idx }
+    if clamped == doc.blocks.len() {
+        doc.blocks.push(Block { kind: move kind, text: move text, rev: r })
+        return
+    }
+    let _ok = try {
+        doc.blocks.insert(clamped, Block { kind: move kind, text: move text, rev: r })?
+        true
+    } catch {
+        std.NotFound {} => false
+    }
+}
+
+priv fn remove_block_at(mut doc: Document, idx: u64) {
+    if idx < doc.blocks.len() {
+        let _ = try { Option<Block>.Some(doc.blocks.remove(idx)?) } catch { std.NotFound {} => .None }
+    }
+}
+
+priv fn format_ordered_num(blocks: Vec<Block>, block_idx: u64) -> u64 {
+    if block_idx >= blocks.len() { return 1u64 }
+    if !(blocks[block_idx].kind is .OrderedItem) { return 1u64 }
+    let count: u64 = 1u64
+    let i = block_idx
+    while i > 0u64 {
+        if blocks[i - 1u64].kind is .OrderedItem {
+            count += 1u64
+            i -= 1u64
+        } else {
+            break
+        }
+    }
+    count
+}
+
+priv fn format_block_md(blocks: Vec<Block>, idx: u64) -> str {
+    let b = blocks[idx].clone()
+    match move b.kind {
+        .Paragraph => b.text
+        .Heading { level } => {
+            let prefix = if level == 1u8 { "# " } else if level == 2u8 { "## " } else { "### " }
+            "$prefix${b.text}"
+        }
+        .BulletItem => "- ${b.text}"
+        .OrderedItem => {
+            let num = format_ordered_num(blocks, idx)
+            "$num. ${b.text}"
+        }
+        .TaskItem { done } => {
+            let box_s = if done { "- [x] " } else { "- [ ] " }
+            "$box_s${b.text}"
+        }
+        .Quote => "> ${b.text}"
+        .CodeBlock { lang } => {
+            if b.text.is_empty() {
+                "```$lang\n```"
+            } else {
+                "```$lang\n${b.text}\n```"
+            }
+        }
+        .Rule => "---"
+    }
+}
+
+/// Creates a blank single-paragraph document with the caret at `(0, 0)`.
+pub fn Document.empty() -> Document {
+    let blocks: Vec<Block> = [Block { kind: .Paragraph, text: "", rev: 1u64 }]
+    Document {
+        blocks: move blocks
+        selection: Selection.collapsed(DocPos { block: 0u64, offset: 0u64 })
+        undo_stack: []
+        redo_stack: []
+        next_rev: 2u64
+        dirty: false
+        last_edit_kind: .None
+        last_edit_ns: 0u64
+    }
+}
+
+/// Computes the 1-based ordinal number for an `OrderedItem` within its consecutive run.
+pub fn Document.ordered_number(doc: Document, block_idx: u64) -> u64 {
+    format_ordered_num(doc.blocks, block_idx)
+}
+
+/// Serializes the document back to clean Markdown. A sole empty paragraph yields `""`.
+pub fn Document.to_markdown(doc: Document) -> str {
+    if doc.blocks.len() == 1u64 && doc.blocks[0u64].kind is .Paragraph && doc.blocks[0u64].text.is_empty() {
+        return ""
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < doc.blocks.len() {
+        if i > 0u64 {
+            if same_tight_run(doc.blocks[i - 1u64].kind, doc.blocks[i].kind) {
+                out.push("\n")
+            } else {
+                out.push("\n\n")
+            }
+        }
+        out.push(format_block_md(doc.blocks, i))
+        i += 1u64
+    }
+    out.push("\n")
+    out
+}
+
+/// Parses Markdown source into a clean `Document` with `dirty = false` and caret at `(0, 0)`.
+pub fn Document.from_markdown(src: str) -> Document {
+    let norm = normalize_newlines(src)
+    let blocks: Vec<Block> = []
+    let next_rev: u64 = 1u64
+    if !norm.is_empty() {
+        let lines = norm.split("\n")
+        let n_lines = lines.len()
+        // Drop a single trailing empty split caused by the file ending with `\n`.
+        if n_lines > 0u64 && lines[n_lines - 1u64].is_empty() {
+            n_lines -= 1u64
+        }
+        let i: u64 = 0u64
+        while i < n_lines {
+            let line = lines[i]
+            if parse_fence_open(line) is .Some((fch, fcount, lang)) {
+                let code: str = ""
+                let first_line = true
+                i += 1u64
+                while i < n_lines {
+                    let inner = lines[i]
+                    if is_fence_close(inner, fch, fcount) {
+                        i += 1u64
+                        break
+                    }
+                    if !first_line {
+                        code.push("\n")
+                    }
+                    code.push(inner)
+                    first_line = false
+                    i += 1u64
+                }
+                next_rev = push_block(mut blocks, next_rev, .CodeBlock { lang: move lang }, move code)
+                continue
+            }
+
+            if line.trim().is_empty() {
+                i += 1u64
+                continue
+            }
+
+            if is_rule_line(line) {
+                next_rev = push_block(mut blocks, next_rev, .Rule, "")
+                i += 1u64
+                continue
+            }
+
+            if parse_heading_prefix(line) is .Some((level, start)) {
+                next_rev = push_block(mut blocks, next_rev, .Heading { level }, line[start..line.len()].clone())
+                i += 1u64
+                continue
+            }
+
+            if line.starts_with("- [ ] ") || line.starts_with("* [ ] ") {
+                next_rev = push_block(mut blocks, next_rev, .TaskItem { done: false }, line[6u64..line.len()].clone())
+                i += 1u64
+                continue
+            }
+
+            if line.starts_with("- [x] ") || line.starts_with("- [X] ") || line.starts_with("* [x] ") || line.starts_with("* [X] ") {
+                next_rev = push_block(mut blocks, next_rev, .TaskItem { done: true }, line[6u64..line.len()].clone())
+                i += 1u64
+                continue
+            }
+
+            if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+                next_rev = push_block(mut blocks, next_rev, .BulletItem, line[2u64..line.len()].clone())
+                i += 1u64
+                continue
+            }
+
+            if parse_ordered_prefix(line) is .Some(start) {
+                next_rev = push_block(mut blocks, next_rev, .OrderedItem, line[start..line.len()].clone())
+                i += 1u64
+                continue
+            }
+
+            if line.starts_with("> ") {
+                next_rev = push_block(mut blocks, next_rev, .Quote, line[2u64..line.len()].clone())
+                i += 1u64
+                continue
+            }
+
+            if line == ">" {
+                next_rev = push_block(mut blocks, next_rev, .Quote, "")
+                i += 1u64
+                continue
+            }
+
+            next_rev = push_block(mut blocks, next_rev, .Paragraph, line.clone())
+            i += 1u64
+        }
+    }
+
+    if blocks.is_empty() {
+        next_rev = push_block(mut blocks, next_rev, .Paragraph, "")
+    }
+
+    Document {
+        blocks: move blocks
+        selection: Selection.collapsed(DocPos { block: 0u64, offset: 0u64 })
+        undo_stack: []
+        redo_stack: []
+        next_rev
+        dirty: false
+        last_edit_kind: .None
+        last_edit_ns: 0u64
+    }
+}
+
+priv fn delete_selection_raw(mut doc: Document) {
+    if doc.selection.is_empty() { return }
+    let (lo, hi) = doc.selection.ordered()
+    if lo.block == hi.block {
+        let next_t = splice_str(doc.blocks[lo.block].text, lo.offset, hi.offset, "")
+        set_block_text(mut doc, lo.block, move next_t)
+        doc.selection = Selection.collapsed(DocPos { block: lo.block, offset: snap_offset(doc.blocks[lo.block].text, lo.offset) })
+        return
+    }
+    let first_prefix = doc.blocks[lo.block].text[0u64..snap_offset(doc.blocks[lo.block].text, lo.offset)].clone()
+    let last_suffix = doc.blocks[hi.block].text[snap_offset(doc.blocks[hi.block].text, hi.offset)..doc.blocks[hi.block].text.len()].clone()
+    let join_off = first_prefix.len()
+    let keep_first = !kind_is_rule(doc.blocks[lo.block].kind)
+    let keep_last_as_separate = kind_is_code(doc.blocks[lo.block].kind) != kind_is_code(doc.blocks[hi.block].kind) && !last_suffix.is_empty()
+
+    // Remove blocks strictly between lo.block and hi.block, plus hi.block when merging.
+    let del_count = hi.block - lo.block
+    let k: u64 = 0u64
+    while k < del_count {
+        remove_block_at(mut doc, lo.block + 1u64)
+        k += 1u64
+    }
+
+    if !keep_first {
+        set_block_kind(mut doc, lo.block, .Paragraph)
+        set_block_text(mut doc, lo.block, move last_suffix)
+        doc.selection = Selection.collapsed(DocPos { block: lo.block, offset: 0u64 })
+    } else if keep_last_as_separate {
+        set_block_text(mut doc, lo.block, move first_prefix)
+        insert_block_at(mut doc, lo.block + 1u64, .Paragraph, move last_suffix)
+        doc.selection = Selection.collapsed(DocPos { block: lo.block, offset: join_off })
+    } else {
+        first_prefix.push(last_suffix)
+        set_block_text(mut doc, lo.block, move first_prefix)
+        doc.selection = Selection.collapsed(DocPos { block: lo.block, offset: snap_offset(doc.blocks[lo.block].text, join_off) })
+    }
+    ensure_invariants(mut doc)
+}
+
+priv fn convert_with_stripped_prefix(mut doc: Document, b: u64, strip_len: u64, move new_kind: BlockKind) {
+    force_push_undo(mut doc)
+    let text = doc.blocks[b].text
+    let rest = if strip_len <= text.len() { text[strip_len..text.len()].clone() } else { "" }
+    let old_off = doc.selection.caret.offset
+    let next_off = if old_off > strip_len { old_off - strip_len } else { 0u64 }
+    set_block_kind(mut doc, b, move new_kind)
+    set_block_text(mut doc, b, move rest)
+    doc.selection = Selection.collapsed(DocPos { block: b, offset: snap_offset(doc.blocks[b].text, next_off) })
+    doc.dirty = true
+}
+
+priv fn try_live_space_trigger(mut doc: Document) {
+    if !doc.selection.is_empty() { return }
+    let b = doc.selection.caret.block
+    let off = doc.selection.caret.offset
+    let text = doc.blocks[b].text
+    if off == 0u64 || off > text.len() { return }
+    let prefix = text[0u64..off]
+
+    match doc.blocks[b].kind {
+        .Paragraph => {
+            if prefix == "# " {
+                convert_with_stripped_prefix(mut doc, b, 2u64, .Heading { level: 1u8 })
+            } else if prefix == "## " {
+                convert_with_stripped_prefix(mut doc, b, 3u64, .Heading { level: 2u8 })
+            } else if prefix == "### " {
+                convert_with_stripped_prefix(mut doc, b, 4u64, .Heading { level: 3u8 })
+            } else if prefix == "- " || prefix == "* " || prefix == "+ " {
+                convert_with_stripped_prefix(mut doc, b, 2u64, .BulletItem)
+            } else if prefix == "> " {
+                convert_with_stripped_prefix(mut doc, b, 2u64, .Quote)
+            } else if prefix == "``` " {
+                convert_with_stripped_prefix(mut doc, b, 4u64, .CodeBlock { lang: "" })
+            } else if prefix.starts_with("```") && prefix.ends_with(" ") {
+                let lang = prefix[3u64..prefix.len() - 1u64]
+                if !lang.contains(" ") && !lang.contains("`") {
+                    convert_with_stripped_prefix(mut doc, b, off, .CodeBlock { lang: lang.clone() })
+                }
+            } else if prefix.len() >= 3u64 && prefix.ends_with(". ") {
+                let digits = prefix[0u64..prefix.len() - 2u64]
+                if is_all_digits(digits) {
+                    convert_with_stripped_prefix(mut doc, b, off, .OrderedItem)
+                }
+            }
+        }
+        .BulletItem => {
+            if prefix == "[ ] " {
+                convert_with_stripped_prefix(mut doc, b, 4u64, .TaskItem { done: false })
+            } else if prefix == "[x] " || prefix == "[X] " {
+                convert_with_stripped_prefix(mut doc, b, 4u64, .TaskItem { done: true })
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn insert_single_line_raw(mut doc: Document, ins: str) {
+    let b = doc.selection.caret.block
+    let off = doc.selection.caret.offset
+    let next_t = splice_str(doc.blocks[b].text, off, off, ins)
+    let next_off = snap_offset(next_t, off + ins.len())
+    set_block_text(mut doc, b, move next_t)
+    doc.selection = Selection.collapsed(DocPos { block: b, offset: next_off })
+}
+
+/// Inserts text at the caret (replacing any active selection). Outside code blocks, a trailing
+/// space can trigger live Markdown block conversion (`# `, `- `, `1. `, `> `, `[ ] `, ```` ``` ````).
+pub fn Document.insert_text(mut doc: Document, text: str, now_ns: u64) {
+    if text.is_empty() { return }
+    let norm = normalize_newlines(text)
+    if norm.contains("\n") && !kind_is_code(doc.blocks[doc.selection.caret.block].kind) {
+        doc.paste_text(norm, now_ns)
+        return
+    }
+    let group = if !doc.selection.is_empty() || norm == " " || norm.len() > 4u64 { EditGroup.None } else { EditGroup.Typing }
+    push_undo(mut doc, group, now_ns)
+    if !doc.selection.is_empty() {
+        delete_selection_raw(mut doc)
+    }
+    let b = doc.selection.caret.block
+    if kind_is_rule(doc.blocks[b].kind) {
+        insert_block_at(mut doc, b + 1u64, .Paragraph, "")
+        doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+    }
+    insert_single_line_raw(mut doc, norm)
+    doc.dirty = true
+    let cur_b = doc.selection.caret.block
+    if !kind_is_code(doc.blocks[cur_b].kind) && norm.ends_with(" ") {
+        try_live_space_trigger(mut doc)
+    }
+}
+
+/// Pastes text at the caret. Outside code blocks, multi-line pastes are parsed as Markdown blocks.
+pub fn Document.paste_text(mut doc: Document, text: str, now_ns: u64) {
+    if text.is_empty() { return }
+    let norm = normalize_newlines(text)
+    force_push_undo(mut doc)
+    if !doc.selection.is_empty() {
+        delete_selection_raw(mut doc)
+    }
+    let b = doc.selection.caret.block
+    if kind_is_rule(doc.blocks[b].kind) {
+        insert_block_at(mut doc, b + 1u64, .Paragraph, "")
+        doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+        b += 1u64
+    }
+    if kind_is_code(doc.blocks[b].kind) || !norm.contains("\n") {
+        insert_single_line_raw(mut doc, norm)
+        doc.dirty = true
+        return
+    }
+    let parsed = Document.from_markdown(norm)
+    let pcount = parsed.blocks.len()
+    if pcount == 0u64 { return }
+    let off = snap_offset(doc.blocks[b].text, doc.selection.caret.offset)
+    let before = doc.blocks[b].text[0u64..off].clone()
+    let after = doc.blocks[b].text[off..doc.blocks[b].text.len()].clone()
+
+    if pcount == 1u64 {
+        let p0 = parsed.blocks[0u64].clone()
+        if before.is_empty() && after.is_empty() && doc.blocks[b].kind is .Paragraph {
+            set_block_kind(mut doc, b, move p0.kind)
+            let p_len = p0.text.len()
+            set_block_text(mut doc, b, move p0.text)
+            doc.selection = Selection.collapsed(DocPos { block: b, offset: p_len })
+        } else {
+            let merged = before
+            merged.push(p0.text)
+            let end_off = merged.len()
+            merged.push(after)
+            set_block_text(mut doc, b, move merged)
+            doc.selection = Selection.collapsed(DocPos { block: b, offset: end_off })
+        }
+        doc.dirty = true
+        return
+    }
+
+    let first_p = parsed.blocks[0u64].clone()
+    if before.is_empty() && doc.blocks[b].kind is .Paragraph {
+        set_block_kind(mut doc, b, move first_p.kind)
+        set_block_text(mut doc, b, move first_p.text)
+    } else {
+        before.push(first_p.text)
+        set_block_text(mut doc, b, move before)
+    }
+
+    let idx: u64 = 1u64
+    while idx < pcount {
+        let pb = parsed.blocks[idx].clone()
+        if idx + 1u64 == pcount {
+            if kind_is_rule(pb.kind) || kind_is_code(pb.kind) {
+                insert_block_at(mut doc, b + idx, move pb.kind, move pb.text)
+                if !after.is_empty() {
+                    insert_block_at(mut doc, b + idx + 1u64, .Paragraph, after.clone())
+                    doc.selection = Selection.collapsed(DocPos { block: b + idx + 1u64, offset: 0u64 })
+                } else {
+                    let end_off = doc.blocks[b + idx].text.len()
+                    doc.selection = Selection.collapsed(DocPos { block: b + idx, offset: end_off })
+                }
+            } else {
+                let end_off = pb.text.len()
+                let tail = pb.text
+                tail.push(after)
+                insert_block_at(mut doc, b + idx, move pb.kind, move tail)
+                doc.selection = Selection.collapsed(DocPos { block: b + idx, offset: end_off })
+            }
+        } else {
+            insert_block_at(mut doc, b + idx, move pb.kind, move pb.text)
+        }
+        idx += 1u64
+    }
+    doc.dirty = true
+    ensure_invariants(mut doc)
+}
+
+priv fn exit_code_block_below(mut doc: Document, b: u64) {
+    if b + 1u64 < doc.blocks.len() && doc.blocks[b + 1u64].kind is .Paragraph && doc.blocks[b + 1u64].text.is_empty() {
+        doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+    } else {
+        insert_block_at(mut doc, b + 1u64, .Paragraph, "")
+        doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+    }
+}
+
+/// Moves focus to an empty paragraph immediately below the current block, inserting one if needed.
+pub fn Document.exit_block_below(mut doc: Document) {
+    let b = doc.selection.caret.block
+    if b + 1u64 < doc.blocks.len() && doc.blocks[b + 1u64].kind is .Paragraph && doc.blocks[b + 1u64].text.is_empty() {
+        doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+        return
+    }
+    force_push_undo(mut doc)
+    insert_block_at(mut doc, b + 1u64, .Paragraph, "")
+    doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+    doc.dirty = true
+}
+
+/// Moves focus to an empty paragraph immediately above the current block, inserting one if needed.
+pub fn Document.exit_block_above(mut doc: Document) {
+    let b = doc.selection.caret.block
+    if b > 0u64 && doc.blocks[b - 1u64].kind is .Paragraph && doc.blocks[b - 1u64].text.is_empty() {
+        doc.selection = Selection.collapsed(DocPos { block: b - 1u64, offset: 0u64 })
+        return
+    }
+    force_push_undo(mut doc)
+    insert_block_at(mut doc, b, .Paragraph, "")
+    doc.selection = Selection.collapsed(DocPos { block: b, offset: 0u64 })
+    doc.dirty = true
+}
+
+/// Handles Enter / Shift+Enter / Cmd+Enter with live fence, rule, list, heading, and code-block rules.
+pub fn Document.press_enter(mut doc: Document, shift_or_cmd: bool, _now_ns: u64) {
+    force_push_undo(mut doc)
+    if !doc.selection.is_empty() {
+        delete_selection_raw(mut doc)
+    }
+    let b = doc.selection.caret.block
+    let off = snap_offset(doc.blocks[b].text, doc.selection.caret.offset)
+    let text = doc.blocks[b].text
+
+    match doc.blocks[b].kind {
+        .Paragraph => {
+            if text.starts_with("```") {
+                let lang = text[3u64..text.len()].trim()
+                if !lang.contains(" ") && !lang.contains("`") {
+                    set_block_kind(mut doc, b, .CodeBlock { lang: lang.clone() })
+                    set_block_text(mut doc, b, "")
+                    doc.selection = Selection.collapsed(DocPos { block: b, offset: 0u64 })
+                    doc.dirty = true
+                    return
+                }
+            }
+            let trimmed = text.trim()
+            if trimmed == "---" || trimmed == "***" {
+                set_block_kind(mut doc, b, .Rule)
+                set_block_text(mut doc, b, "")
+                insert_block_at(mut doc, b + 1u64, .Paragraph, "")
+                doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+                doc.dirty = true
+                return
+            }
+            let left = text[0u64..off].clone()
+            let right = text[off..text.len()].clone()
+            set_block_text(mut doc, b, move left)
+            insert_block_at(mut doc, b + 1u64, .Paragraph, move right)
+            doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+            doc.dirty = true
+        }
+        .Heading { .. } => {
+            if off == 0u64 && !text.is_empty() {
+                insert_block_at(mut doc, b, .Paragraph, "")
+                doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+            } else {
+                let left = text[0u64..off].clone()
+                let right = text[off..text.len()].clone()
+                set_block_text(mut doc, b, move left)
+                insert_block_at(mut doc, b + 1u64, .Paragraph, move right)
+                doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+            }
+            doc.dirty = true
+        }
+        .BulletItem => {
+            if text.is_empty() {
+                set_block_kind(mut doc, b, .Paragraph)
+                doc.selection = Selection.collapsed(DocPos { block: b, offset: 0u64 })
+            } else {
+                let left = text[0u64..off].clone()
+                let right = text[off..text.len()].clone()
+                set_block_text(mut doc, b, move left)
+                insert_block_at(mut doc, b + 1u64, .BulletItem, move right)
+                doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+            }
+            doc.dirty = true
+        }
+        .OrderedItem => {
+            if text.is_empty() {
+                set_block_kind(mut doc, b, .Paragraph)
+                doc.selection = Selection.collapsed(DocPos { block: b, offset: 0u64 })
+            } else {
+                let left = text[0u64..off].clone()
+                let right = text[off..text.len()].clone()
+                set_block_text(mut doc, b, move left)
+                insert_block_at(mut doc, b + 1u64, .OrderedItem, move right)
+                doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+            }
+            doc.dirty = true
+        }
+        .TaskItem { .. } => {
+            if text.is_empty() {
+                set_block_kind(mut doc, b, .Paragraph)
+                doc.selection = Selection.collapsed(DocPos { block: b, offset: 0u64 })
+            } else {
+                let left = text[0u64..off].clone()
+                let right = text[off..text.len()].clone()
+                set_block_text(mut doc, b, move left)
+                insert_block_at(mut doc, b + 1u64, .TaskItem { done: false }, move right)
+                doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+            }
+            doc.dirty = true
+        }
+        .Quote => {
+            if text.is_empty() {
+                set_block_kind(mut doc, b, .Paragraph)
+                doc.selection = Selection.collapsed(DocPos { block: b, offset: 0u64 })
+            } else {
+                let left = text[0u64..off].clone()
+                let right = text[off..text.len()].clone()
+                set_block_text(mut doc, b, move left)
+                insert_block_at(mut doc, b + 1u64, .Quote, move right)
+                doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+            }
+            doc.dirty = true
+        }
+        .CodeBlock { .. } => {
+            if shift_or_cmd {
+                exit_code_block_below(mut doc, b)
+                doc.dirty = true
+                return
+            }
+            let (lstart, lend) = hard_line_bounds(text, off)
+            if text[lstart..lend].trim() == "```" {
+                let rm_lo = if lstart > 0u64 { lstart - 1u64 } else { lstart }
+                let rm_hi = if lstart == 0u64 && lend < text.len() { lend + 1u64 } else { lend }
+                let cleaned = splice_str(text, rm_lo, rm_hi, "")
+                set_block_text(mut doc, b, move cleaned)
+                exit_code_block_below(mut doc, b)
+                doc.dirty = true
+                return
+            }
+            if off == text.len() && text[lstart..lend].trim().is_empty() && lstart > 0u64 {
+                let prev_end = lstart - 1u64
+                let (prev_start, _) = hard_line_bounds(text, prev_end)
+                if text[prev_start..prev_end].trim().is_empty() {
+                    let cut = prev_start
+                    if cut > 0u64 && text.byte(cut - 1u64) == '\n' {
+                        cut -= 1u64
+                    }
+                    let cleaned = text[0u64..cut].clone()
+                    set_block_text(mut doc, b, move cleaned)
+                    exit_code_block_below(mut doc, b)
+                    doc.dirty = true
+                    return
+                }
+                let indent = leading_spaces(text, lstart, lend)
+                let cleaned = text[0u64..lstart].clone()
+                cleaned.push("\n")
+                cleaned.push(make_spaces(indent))
+                let next_off = cleaned.len()
+                set_block_text(mut doc, b, move cleaned)
+                doc.selection = Selection.collapsed(DocPos { block: b, offset: next_off })
+                doc.dirty = true
+                return
+            }
+            let indent = leading_spaces(text, lstart, if off < lend { off } else { lend })
+            let ins: str = "\n"
+            ins.push(make_spaces(indent))
+            insert_single_line_raw(mut doc, ins)
+            doc.dirty = true
+        }
+        .Rule => {
+            insert_block_at(mut doc, b + 1u64, .Paragraph, "")
+            doc.selection = Selection.collapsed(DocPos { block: b + 1u64, offset: 0u64 })
+            doc.dirty = true
+        }
+    }
+}
+
+/// Handles Backspace (including word/line deletion and block unformatting at offset 0).
+pub fn Document.press_backspace(mut doc: Document, unit: ui.CaretUnit, now_ns: u64) {
+    if !doc.selection.is_empty() {
+        force_push_undo(mut doc)
+        delete_selection_raw(mut doc)
+        doc.dirty = true
+        return
+    }
+    let b = doc.selection.caret.block
+    let off = snap_offset(doc.blocks[b].text, doc.selection.caret.offset)
+    if off == 0u64 {
+        match doc.blocks[b].kind {
+            .Heading { .. } | .BulletItem | .OrderedItem | .TaskItem { .. } | .Quote => {
+                force_push_undo(mut doc)
+                set_block_kind(mut doc, b, .Paragraph)
+                doc.dirty = true
+            }
+            .CodeBlock { .. } => {
+                if doc.blocks[b].text.is_empty() {
+                    force_push_undo(mut doc)
+                    set_block_kind(mut doc, b, .Paragraph)
+                    doc.dirty = true
+                }
+            }
+            .Rule => {
+                force_push_undo(mut doc)
+                if doc.blocks.len() == 1u64 {
+                    set_block_kind(mut doc, 0u64, .Paragraph)
+                    doc.selection = Selection.collapsed(DocPos { block: 0u64, offset: 0u64 })
+                } else {
+                    remove_block_at(mut doc, b)
+                    if b > 0u64 {
+                        let prev = b - 1u64
+                        let end_off = doc.blocks[prev].text.len()
+                        doc.selection = Selection.collapsed(DocPos { block: prev, offset: end_off })
+                    } else {
+                        doc.selection = Selection.collapsed(DocPos { block: 0u64, offset: 0u64 })
+                    }
+                }
+                doc.dirty = true
+            }
+            .Paragraph => {
+                if b == 0u64 { return }
+                let prev = b - 1u64
+                if kind_is_rule(doc.blocks[prev].kind) {
+                    force_push_undo(mut doc)
+                    remove_block_at(mut doc, prev)
+                    doc.selection = Selection.collapsed(DocPos { block: prev, offset: 0u64 })
+                    doc.dirty = true
+                } else if kind_is_code(doc.blocks[prev].kind) {
+                    if doc.blocks[b].text.is_empty() {
+                        force_push_undo(mut doc)
+                        remove_block_at(mut doc, b)
+                        doc.dirty = true
+                    }
+                    let end_off = doc.blocks[prev].text.len()
+                    doc.selection = Selection.collapsed(DocPos { block: prev, offset: end_off })
+                } else {
+                    force_push_undo(mut doc)
+                    let cur_text = doc.blocks[b].text.clone()
+                    let prev_text = doc.blocks[prev].text.clone()
+                    let join_off = prev_text.len()
+                    prev_text.push(cur_text)
+                    set_block_text(mut doc, prev, move prev_text)
+                    remove_block_at(mut doc, b)
+                    doc.selection = Selection.collapsed(DocPos { block: prev, offset: join_off })
+                    doc.dirty = true
+                }
+            }
+        }
+        ensure_invariants(mut doc)
+        return
+    }
+
+    let group = if unit is .Grapheme { EditGroup.Backspace } else { EditGroup.None }
+    push_undo(mut doc, group, now_ns)
+    let text = doc.blocks[b].text
+    let lo = match unit {
+        .Line => {
+            let (lstart, _) = hard_line_bounds(text, off)
+            if lstart == off && off > 0u64 { off - 1u64 } else { lstart }
+        }
+        .Word => {
+            let (lstart, lend) = hard_line_bounds(text, off)
+            if lstart == off && off > 0u64 {
+                off - 1u64
+            } else {
+                let bytes: [u8] = text
+                lstart + ui.edit_step(bytes, lstart, lend - lstart, off - lstart, false, .Word)
+            }
+        }
+        .Grapheme => {
+            let bytes: [u8] = text
+            ui.prev_utf8_cluster(bytes, 0u64, off)
+        }
+    }
+    let next_t = splice_str(text, lo, off, "")
+    let next_off = snap_offset(next_t, lo)
+    set_block_text(mut doc, b, move next_t)
+    doc.selection = Selection.collapsed(DocPos { block: b, offset: next_off })
+    doc.dirty = true
+}
+
+/// Handles forward Delete (including word deletion and safe merging with the next block).
+pub fn Document.press_delete(mut doc: Document, word: bool, now_ns: u64) {
+    if !doc.selection.is_empty() {
+        force_push_undo(mut doc)
+        delete_selection_raw(mut doc)
+        doc.dirty = true
+        return
+    }
+    let b = doc.selection.caret.block
+    let text = doc.blocks[b].text
+    let off = snap_offset(text, doc.selection.caret.offset)
+    if off >= text.len() {
+        if b + 1u64 >= doc.blocks.len() { return }
+        let next_b = b + 1u64
+        if kind_is_rule(doc.blocks[next_b].kind) {
+            force_push_undo(mut doc)
+            remove_block_at(mut doc, next_b)
+            doc.dirty = true
+        } else if !kind_is_code(doc.blocks[b].kind) && !kind_is_code(doc.blocks[next_b].kind) && !kind_is_rule(doc.blocks[b].kind) {
+            force_push_undo(mut doc)
+            let merged = text.clone()
+            merged.push(doc.blocks[next_b].text)
+            set_block_text(mut doc, b, move merged)
+            remove_block_at(mut doc, next_b)
+            doc.dirty = true
+        }
+        return
+    }
+
+    let group = if word { EditGroup.None } else { EditGroup.Delete }
+    push_undo(mut doc, group, now_ns)
+    let hi = if word {
+        let (lstart, lend) = hard_line_bounds(text, off)
+        if off == lend && off < text.len() {
+            off + 1u64
+        } else {
+            let bytes: [u8] = text
+            lstart + ui.edit_step(bytes, lstart, lend - lstart, off - lstart, true, .Word)
+        }
+    } else {
+        let bytes: [u8] = text
+        ui.next_utf8_cluster(bytes, off, text.len())
+    }
+    let next_t = splice_str(text, off, hi, "")
+    set_block_text(mut doc, b, move next_t)
+    doc.selection = Selection.collapsed(DocPos { block: b, offset: snap_offset(doc.blocks[b].text, off) })
+    doc.dirty = true
+}
+
+/// Handles Tab / Shift+Tab (indents or outdents by 2 spaces inside code blocks).
+pub fn Document.press_tab(mut doc: Document, shift: bool, _now_ns: u64) {
+    let b = doc.selection.caret.block
+    if !kind_is_code(doc.blocks[b].kind) { return }
+    force_push_undo(mut doc)
+    if shift {
+        let text = doc.blocks[b].text
+        let off = doc.selection.caret.offset
+        let (lstart, lend) = hard_line_bounds(text, off)
+        let sp = leading_spaces(text, lstart, lend)
+        let rm = if sp >= 2u64 { 2u64 } else { sp }
+        if rm == 0u64 { return }
+        let next_t = splice_str(text, lstart, lstart + rm, "")
+        let next_off = if off > lstart + rm { off - rm } else { lstart }
+        set_block_text(mut doc, b, move next_t)
+        doc.selection = Selection.collapsed(DocPos { block: b, offset: snap_offset(doc.blocks[b].text, next_off) })
+        doc.dirty = true
+    } else {
+        if !doc.selection.is_empty() {
+            delete_selection_raw(mut doc)
+        }
+        insert_single_line_raw(mut doc, "  ")
+        doc.dirty = true
+    }
+}
+
+/// Toggles a `TaskItem`'s checked state.
+pub fn Document.toggle_task(mut doc: Document, block_idx: u64) {
+    if block_idx >= doc.blocks.len() { return }
+    if doc.blocks[block_idx].kind is .TaskItem { done } {
+        force_push_undo(mut doc)
+        set_block_kind(mut doc, block_idx, .TaskItem { done: !done })
+        doc.dirty = true
+    }
+}
+
+/// Wraps (or unwraps) the current single-block selection in inline Markdown `marker`.
+pub fn Document.wrap_inline(mut doc: Document, marker: str, _now_ns: u64) {
+    let (lo, hi) = doc.selection.ordered()
+    if lo.block != hi.block { return }
+    let b = lo.block
+    if kind_is_code(doc.blocks[b].kind) || kind_is_rule(doc.blocks[b].kind) { return }
+    force_push_undo(mut doc)
+    let text = doc.blocks[b].text
+    let mlen = marker.len()
+    let a = snap_offset(text, lo.offset)
+    let c = snap_offset(text, hi.offset)
+    if a == c {
+        let pair = "$marker$marker"
+        let next_t = splice_str(text, a, a, pair)
+        set_block_text(mut doc, b, move next_t)
+        doc.selection = Selection.collapsed(DocPos { block: b, offset: a + mlen })
+        doc.dirty = true
+        return
+    }
+    // Unwrap if already surrounded by marker on both sides.
+    if a >= mlen && c + mlen <= text.len()
+        && text[a - mlen..a] == marker
+        && text[c..c + mlen] == marker {
+        let inner = text[a..c].clone()
+        let next_t = splice_str(text, a - mlen, c + mlen, inner)
+        set_block_text(mut doc, b, move next_t)
+        doc.selection = Selection {
+            anchor: DocPos { block: b, offset: a - mlen }
+            caret: DocPos { block: b, offset: c - mlen }
+        }
+        doc.dirty = true
+        return
+    }
+    let wrapped = "$marker${text[a..c]}$marker"
+    let next_t = splice_str(text, a, c, wrapped)
+    set_block_text(mut doc, b, move next_t)
+    doc.selection = Selection {
+        anchor: DocPos { block: b, offset: a + mlen }
+        caret: DocPos { block: b, offset: c + mlen }
+    }
+    doc.dirty = true
+}
+
+/// Returns the currently selected text (Markdown-formatted across multiple blocks).
+pub fn Document.selected_text(doc: Document) -> str {
+    if doc.selection.is_empty() { return "" }
+    let (lo, hi) = doc.selection.ordered()
+    if lo.block == hi.block {
+        let t = doc.blocks[lo.block].text
+        let a = snap_offset(t, lo.offset)
+        let b = snap_offset(t, hi.offset)
+        return t[a..b].clone()
+    }
+    let out: str = ""
+    let t0 = doc.blocks[lo.block].text
+    let a0 = snap_offset(t0, lo.offset)
+    out.push(t0[a0..t0.len()])
+    let i = lo.block + 1u64
+    while i < hi.block {
+        if same_tight_run(doc.blocks[i - 1u64].kind, doc.blocks[i].kind) {
+            out.push("\n")
+        } else {
+            out.push("\n\n")
+        }
+        out.push(format_block_md(doc.blocks, i))
+        i += 1u64
+    }
+    if same_tight_run(doc.blocks[hi.block - 1u64].kind, doc.blocks[hi.block].kind) {
+        out.push("\n")
+    } else {
+        out.push("\n\n")
+    }
+    let tn = doc.blocks[hi.block].text
+    let bn = snap_offset(tn, hi.offset)
+    out.push(tn[0u64..bn])
+    out
+}
+
+/// Selects the entire document from `(0, 0)` to the end of the last block.
+pub fn Document.select_all(mut doc: Document) {
+    let last_b = doc.blocks.len() - 1u64
+    let end_off = doc.blocks[last_b].text.len()
+    doc.selection = Selection {
+        anchor: DocPos { block: 0u64, offset: 0u64 }
+        caret: DocPos { block: last_b, offset: end_off }
+    }
+}
+
+/// Reverts the most recent undo snapshot, if available.
+pub fn Document.undo(mut doc: Document) -> bool {
+    let .Some(snap) = (try { Option<UndoSnapshot>.Some(doc.undo_stack.pop()?) } catch { std.NotFound {} => .None }) else {
+        return false
+    }
+    doc.last_edit_kind = .None
+    doc.last_edit_ns = 0u64
+    doc.redo_stack.push(UndoSnapshot {
+        blocks: clone_blocks(doc.blocks)
+        selection: doc.selection
+    })
+    doc.blocks = move snap.blocks
+    doc.selection = snap.selection
+    ensure_invariants(mut doc)
+    doc.dirty = true
+    true
+}
+
+/// Re-applies the most recently undone snapshot, if available.
+pub fn Document.redo(mut doc: Document) -> bool {
+    let .Some(snap) = (try { Option<UndoSnapshot>.Some(doc.redo_stack.pop()?) } catch { std.NotFound {} => .None }) else {
+        return false
+    }
+    doc.last_edit_kind = .None
+    doc.last_edit_ns = 0u64
+    doc.undo_stack.push(UndoSnapshot {
+        blocks: clone_blocks(doc.blocks)
+        selection: doc.selection
+    })
+    doc.blocks = move snap.blocks
+    doc.selection = snap.selection
+    ensure_invariants(mut doc)
+    doc.dirty = true
+    true
+}
+
+/// Moves the caret horizontally by grapheme, word, or hard-line edge, crossing blocks on grapheme steps.
+pub fn Document.move_horizontal(mut doc: Document, dir: MoveDir, extend: bool, unit: ui.CaretUnit) {
+    let right = dir is .Right
+    let sel = doc.selection
+    if !extend && unit is .Grapheme && !sel.is_empty() {
+        let (lo, hi) = sel.ordered()
+        doc.selection = Selection.collapsed(if right { hi } else { lo })
+        return
+    }
+    let b = sel.caret.block
+    let text = doc.blocks[b].text
+    let off = snap_offset(text, sel.caret.offset)
+    let next_pos = if unit is .Grapheme {
+        if right {
+            if off < text.len() {
+                let bytes: [u8] = text
+                DocPos { block: b, offset: ui.next_utf8_cluster(bytes, off, text.len()) }
+            } else if b + 1u64 < doc.blocks.len() {
+                DocPos { block: b + 1u64, offset: 0u64 }
+            } else {
+                sel.caret
+            }
+        } else {
+            if off > 0u64 {
+                let bytes: [u8] = text
+                DocPos { block: b, offset: ui.prev_utf8_cluster(bytes, 0u64, off) }
+            } else if b > 0u64 {
+                let prev = b - 1u64
+                DocPos { block: prev, offset: doc.blocks[prev].text.len() }
+            } else {
+                sel.caret
+            }
+        }
+    } else if unit is .Word {
+        let (lstart, lend) = hard_line_bounds(text, off)
+        if right && off >= text.len() && b + 1u64 < doc.blocks.len() {
+            DocPos { block: b + 1u64, offset: 0u64 }
+        } else if !right && off == 0u64 && b > 0u64 {
+            let prev = b - 1u64
+            DocPos { block: prev, offset: doc.blocks[prev].text.len() }
+        } else if right && off == lend && off < text.len() {
+            DocPos { block: b, offset: off + 1u64 }
+        } else if !right && off == lstart && off > 0u64 {
+            DocPos { block: b, offset: off - 1u64 }
+        } else {
+            let bytes: [u8] = text
+            let step = ui.edit_step(bytes, lstart, lend - lstart, off - lstart, right, .Word)
+            DocPos { block: b, offset: lstart + step }
+        }
+    } else {
+        let (lstart, lend) = hard_line_bounds(text, off)
+        DocPos { block: b, offset: if right { lend } else { lstart } }
+    }
+    doc.selection = Selection {
+        anchor: if extend { sel.anchor } else { next_pos }
+        caret: next_pos
+    }
+}
+
+/// Returns the word selection around `pos` (used for double-click selection).
+pub fn Document.word_at(doc: Document, pos: DocPos) -> Selection {
+    if pos.block >= doc.blocks.len() { return Selection.collapsed(pos) }
+    let text = doc.blocks[pos.block].text
+    if text.is_empty() { return Selection.collapsed(DocPos { block: pos.block, offset: 0u64 }) }
+    let off = snap_offset(text, pos.offset)
+    let (lstart, lend) = hard_line_bounds(text, off)
+    if lend <= lstart { return Selection.collapsed(DocPos { block: pos.block, offset: off }) }
+    let bytes: [u8] = text
+    let (lo, hi) = ui.edit_run(bytes, lstart, lend - lstart, off - lstart)
+    Selection {
+        anchor: DocPos { block: pos.block, offset: lstart + lo }
+        caret: DocPos { block: pos.block, offset: lstart + hi }
+    }
+}

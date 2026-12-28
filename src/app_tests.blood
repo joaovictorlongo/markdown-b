@@ -1,0 +1,330 @@
+namespace markdown_b.app_tests
+
+priv fn dispatch_msg(mut s: markdown_b.AppState, move msg: markdown_b.Msg) -> bool needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost } {
+    let cmds = ui.Cmds.new<markdown_b.Msg>()
+    markdown_b.update_app(mut s, move msg, mut cmds)
+    let quit = false
+    cmds.drain { move eff =>
+        if eff is .Quit { quit = true }
+    }
+    quit
+}
+
+priv fn type_str(mut s: markdown_b.AppState, text: str) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost } {
+    let bytes: [u8] = text
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let next = ui.next_utf8_cluster(bytes, i, bytes.len())
+        let ch = text[i..next]
+        if ch == " " {
+            let _ = dispatch_msg(mut s, .Key { key: .Space, mods: ui.Mods {}, repeat: false })
+        } else if ch == "\n" {
+            let _ = dispatch_msg(mut s, .Key { key: .Enter, mods: ui.Mods {}, repeat: false })
+        } else {
+            let _ = dispatch_msg(mut s, .Text { text: ch.clone() })
+        }
+        i = next
+    }
+}
+
+test "end-to-end live formatting, save dialog, dirty title, and open dialog in MemFs" {
+    provide { std.sys.MemFs, ui.WindowHost, ui.desktop.Host.Memory } {
+        std.sys.Fs.make_dir_all("/notes")?
+        ui.desktop.MemoryDesktopCtrl.reset()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/notes/demo.md"))
+
+        let s = markdown_b.AppState.new()
+        let _ = dispatch_msg(mut s, .WindowChanged { info: ui.WindowInfo { w: 860.0, h: 660.0, scale: 2.0, focused: true } })
+        assert s.window_title() == "Untitled.md"
+
+        type_str(mut s, "# Meu Título\n- primeiro\nsegundo\n\n```blood\nlet x = 1")
+        assert s.doc.blocks[0u64].kind == .Heading { level: 1u8 }
+        assert s.doc.blocks[1u64].kind == .BulletItem
+        assert s.doc.blocks[2u64].kind == .BulletItem
+        assert s.doc.blocks[3u64].kind == .CodeBlock { lang: "blood" }
+        assert s.window_title() == "Untitled.md •"
+
+        let _ = dispatch_msg(mut s, .Save)
+        assert !s.doc.dirty
+        assert s.window_title() == "demo.md"
+        assert s.toast is .Some(_)
+
+        let saved = std.sys.Fs.read_text("/notes/demo.md")?
+        assert saved == "# Meu Título\n\n- primeiro\n- segundo\n\n```blood\nlet x = 1\n```\n"
+
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/notes/demo.md"]))
+        let _ = dispatch_msg(mut s, .Open)
+        assert s.file_path == .Some("/notes/demo.md")
+        assert s.doc.blocks.len() == 4u64
+        assert !s.doc.dirty
+    }
+}
+
+test "unsaved close guard handles cancel, discard, and save" {
+    provide { std.sys.MemFs, ui.WindowHost, ui.desktop.Host.Memory } {
+        std.sys.Fs.make_dir_all("/notes")?
+        ui.desktop.MemoryDesktopCtrl.reset()
+        let s = markdown_b.AppState.new()
+        s.open_initial_path("/notes/unsaved.md")
+        type_str(mut s, "draft")
+        assert s.doc.dirty
+
+        let q1 = dispatch_msg(mut s, .RequestClose)
+        assert !q1
+        assert s.confirm_modal == .Some(.Close)
+
+        let _ = dispatch_msg(mut s, .ConfirmCancel)
+        assert s.confirm_modal is .None
+
+        let _ = dispatch_msg(mut s, .RequestClose)
+        let q2 = dispatch_msg(mut s, .ConfirmDiscard)
+        assert q2
+        assert !std.sys.Fs.exists("/notes/unsaved.md")?
+
+        let _ = dispatch_msg(mut s, .RequestClose)
+        let q3 = dispatch_msg(mut s, .ConfirmSave)
+        assert q3
+        assert std.sys.Fs.read_text("/notes/unsaved.md")? == "draft\n"
+    }
+}
+
+test "clicking task checkbox toggles item without stealing editor focus" {
+    provide { std.sys.MemFs, ui.WindowHost, ui.desktop.Host.Memory } {
+        std.sys.Fs.make_dir_all("/notes")?
+        std.sys.write_text("/notes/tasks.md", "- [ ] ship\n")?
+        let s = markdown_b.AppState.new()
+        s.open_initial_path("/notes/tasks.md")
+        let (col_left, _) = s.col_metrics()
+        let _ = dispatch_msg(mut s, .PointerDown {
+            x: col_left + 8.0
+            y: s.layouts[0u64].y + s.layouts[0u64].text_y + 10.0
+            clicks: 1u32
+            shift: false
+            rect_w: s.viewport_w
+            rect_h: s.viewport_h
+        })
+        assert s.doc.blocks[0u64].kind == .TaskItem { done: true }
+        assert s.editor_focused
+        assert s.doc.dirty
+    }
+}
+
+test "headless scene renders draw_app cleanly and routes focus" {
+    provide { ui.WindowHost } {
+        let s = markdown_b.AppState.new()
+        s.relayout()
+        let w = ui.Scene.open<markdown_b.Msg>(128, 860.0, 660.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, markdown_b.draw_app)
+        assert w.node_count() > 0u64
+    }
+}
+
+test "ime_cursor reflects focus and modal state" {
+    provide { std.sys.MemFs, ui.WindowHost, ui.desktop.Host.Memory } {
+        let s = markdown_b.AppState.new()
+        s.relayout()
+        let cur0 = s.ime_cursor()
+        assert cur0.active == 1u32
+
+        s.window_focused = false
+        assert s.ime_cursor().active == 0u32
+        s.window_focused = true
+
+        s.editor_focused = false
+        assert s.ime_cursor().active == 0u32
+        s.editor_focused = true
+
+        s.confirm_modal = .Some(.Close)
+        assert s.ime_cursor().active == 0u32
+    }
+}
+
+test "scene routes Preedit and Commit IME events into editor on_input" {
+    provide { std.sys.MemFs, ui.WindowHost, ui.desktop.Host.Memory } {
+        let s = markdown_b.AppState.new()
+        s.relayout()
+        let w = ui.Scene.open<markdown_b.Msg>(128, 860.0, 660.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, markdown_b.draw_app)
+
+        // Focus editor via pointer down inside the editor container.
+        let _ = w.input_with(
+            mut s,
+            .Down { x: 430.0, y: 80.0 },
+            markdown_b.draw_app,
+            |mut st, move msg, move cmds| {
+                markdown_b.update_app(mut st, move msg, mut cmds)
+                move cmds
+            },
+        )
+        let _ = w.input_with(
+            mut s,
+            .Up { x: 430.0, y: 80.0 },
+            markdown_b.draw_app,
+            |mut st, move msg, move cmds| {
+                markdown_b.update_app(mut st, move msg, mut cmds)
+                move cmds
+            },
+        )
+
+        // Simulate dead-key preedit preview followed by commits.
+        let _ = w.input_with(
+            mut s,
+            .Preedit { text: "`", cursor_start: 1u32, cursor_end: 1u32 },
+            markdown_b.draw_app,
+            |mut st, move msg, move cmds| {
+                markdown_b.update_app(mut st, move msg, mut cmds)
+                move cmds
+            },
+        )
+        assert s.composing_text == "`"
+
+        let _ = w.input_with(
+            mut s,
+            .Commit { text: "```json", composed: true },
+            markdown_b.draw_app,
+            |mut st, move msg, move cmds| {
+                markdown_b.update_app(mut st, move msg, mut cmds)
+                move cmds
+            },
+        )
+        assert s.composing_text == ""
+        assert s.doc.blocks[0u64].text == "```json"
+
+        let _ = w.input_with(
+            mut s,
+            .Key { key: .Enter, mods: ui.Mods {} },
+            markdown_b.draw_app,
+            |mut st, move msg, move cmds| {
+                markdown_b.update_app(mut st, move msg, mut cmds)
+                move cmds
+            },
+        )
+        assert s.doc.blocks[0u64].kind == .CodeBlock { lang: "json" }
+
+        let _ = w.input_with(
+            mut s,
+            .Commit { text: "'\"á", composed: true },
+            markdown_b.draw_app,
+            |mut st, move msg, move cmds| {
+                markdown_b.update_app(mut st, move msg, mut cmds)
+                move cmds
+            },
+        )
+        assert s.doc.blocks[0u64].text == "'\"á"
+    }
+}
+
+test "exiting trailing code block via Down, Right, Escape, and click below works" {
+    provide { std.sys.MemFs, ui.WindowHost, ui.desktop.Host.Memory } {
+        // Down arrow: first moves inside multi-line code block, second exits to new Paragraph.
+        let s1 = markdown_b.AppState.new()
+        let _ = dispatch_msg(mut s1, .WindowChanged { info: ui.WindowInfo { w: 860.0, h: 660.0, scale: 2.0, focused: true } })
+        type_str(mut s1, "```js\nline1\nline2")
+        s1.doc.selection = markdown_b.Selection.collapsed(markdown_b.DocPos { block: 0u64, offset: 0u64 })
+        s1.relayout()
+        let _ = dispatch_msg(mut s1, .Key { key: .Down, mods: ui.Mods {}, repeat: false })
+        assert s1.doc.blocks.len() == 1u64
+        assert s1.doc.selection.caret.block == 0u64
+        assert s1.doc.selection.caret.offset >= 6u64
+        let _ = dispatch_msg(mut s1, .Key { key: .Down, mods: ui.Mods {}, repeat: false })
+        assert s1.doc.blocks.len() == 2u64
+        assert s1.doc.blocks[1u64].kind == .Paragraph
+        assert s1.doc.selection.caret == markdown_b.DocPos { block: 1u64, offset: 0u64 }
+        type_str(mut s1, "# Depois")
+        assert s1.doc.blocks[1u64].kind == .Heading { level: 1u8 }
+        assert s1.doc.blocks[1u64].text == "Depois"
+        assert s1.ime_cursor().active == 1u32
+
+        // Right arrow at end of trailing code block exits below.
+        let s2 = markdown_b.AppState.new()
+        let _ = dispatch_msg(mut s2, .WindowChanged { info: ui.WindowInfo { w: 860.0, h: 660.0, scale: 2.0, focused: true } })
+        type_str(mut s2, "```txt\nhello")
+        let _ = dispatch_msg(mut s2, .Key { key: .Right, mods: ui.Mods {}, repeat: false })
+        assert s2.doc.blocks.len() == 2u64
+        assert s2.doc.blocks[1u64].kind == .Paragraph
+        assert s2.doc.selection.caret == markdown_b.DocPos { block: 1u64, offset: 0u64 }
+
+        // Escape inside code block exits below.
+        let s3 = markdown_b.AppState.new()
+        let _ = dispatch_msg(mut s3, .WindowChanged { info: ui.WindowInfo { w: 860.0, h: 660.0, scale: 2.0, focused: true } })
+        type_str(mut s3, "```txt\nmid")
+        s3.doc.selection = markdown_b.Selection.collapsed(markdown_b.DocPos { block: 0u64, offset: 1u64 })
+        let _ = dispatch_msg(mut s3, .Key { key: .Escape, mods: ui.Mods {}, repeat: false })
+        assert s3.doc.blocks.len() == 2u64
+        assert s3.doc.blocks[1u64].kind == .Paragraph
+        assert s3.doc.selection.caret == markdown_b.DocPos { block: 1u64, offset: 0u64 }
+
+        // Clicking below code block card creates/focuses a Paragraph below.
+        let s4 = markdown_b.AppState.new()
+        let _ = dispatch_msg(mut s4, .WindowChanged { info: ui.WindowInfo { w: 860.0, h: 660.0, scale: 2.0, focused: true } })
+        type_str(mut s4, "```txt\nbox")
+        let bm = markdown_b.block_metrics(s4.doc.blocks[0u64].kind, 0u64)
+        let card_bottom = s4.layouts[0u64].y + s4.layouts[0u64].h - bm.bottom_margin
+        let _ = dispatch_msg(mut s4, .PointerDown {
+            x: 400.0
+            y: card_bottom + 20.0
+            clicks: 1u32
+            shift: false
+            rect_w: s4.viewport_w
+            rect_h: s4.viewport_h
+        })
+        assert s4.doc.blocks.len() == 2u64
+        assert s4.doc.blocks[1u64].kind == .Paragraph
+        assert s4.doc.selection.caret == markdown_b.DocPos { block: 1u64, offset: 0u64 }
+        assert s4.ime_cursor().active == 1u32
+    }
+}
+
+test "exiting leading code block above via Up, Left, and click above respects repeat guard" {
+    provide { std.sys.MemFs, ui.WindowHost, ui.desktop.Host.Memory } {
+        // Up arrow with repeat=true does NOT insert a paragraph above.
+        let s1 = markdown_b.AppState.new()
+        let _ = dispatch_msg(mut s1, .WindowChanged { info: ui.WindowInfo { w: 860.0, h: 660.0, scale: 2.0, focused: true } })
+        type_str(mut s1, "```txt\ntop")
+        s1.doc.selection = markdown_b.Selection.collapsed(markdown_b.DocPos { block: 0u64, offset: 0u64 })
+        s1.relayout()
+        let _ = dispatch_msg(mut s1, .Key { key: .Up, mods: ui.Mods {}, repeat: true })
+        assert s1.doc.blocks.len() == 1u64
+        assert s1.doc.blocks[0u64].kind == .CodeBlock { lang: "txt" }
+
+        // Up arrow with repeat=false on line 0 inserts a Paragraph above at index 0.
+        let _ = dispatch_msg(mut s1, .Key { key: .Up, mods: ui.Mods {}, repeat: false })
+        assert s1.doc.blocks.len() == 2u64
+        assert s1.doc.blocks[0u64].kind == .Paragraph
+        assert s1.doc.blocks[1u64].kind == .CodeBlock { lang: "txt" }
+        assert s1.doc.selection.caret == markdown_b.DocPos { block: 0u64, offset: 0u64 }
+
+        // Left arrow at (0, 0): repeat=true ignored, repeat=false inserts Paragraph above.
+        let s2 = markdown_b.AppState.new()
+        let _ = dispatch_msg(mut s2, .WindowChanged { info: ui.WindowInfo { w: 860.0, h: 660.0, scale: 2.0, focused: true } })
+        type_str(mut s2, "```txt\ntop")
+        s2.doc.selection = markdown_b.Selection.collapsed(markdown_b.DocPos { block: 0u64, offset: 0u64 })
+        s2.relayout()
+        let _ = dispatch_msg(mut s2, .Key { key: .Left, mods: ui.Mods {}, repeat: true })
+        assert s2.doc.blocks.len() == 1u64
+        let _ = dispatch_msg(mut s2, .Key { key: .Left, mods: ui.Mods {}, repeat: false })
+        assert s2.doc.blocks.len() == 2u64
+        assert s2.doc.blocks[0u64].kind == .Paragraph
+        assert s2.doc.blocks[1u64].kind == .CodeBlock { lang: "txt" }
+        assert s2.doc.selection.caret == markdown_b.DocPos { block: 0u64, offset: 0u64 }
+
+        // Clicking above block 0 inserts a Paragraph above.
+        let s3 = markdown_b.AppState.new()
+        let _ = dispatch_msg(mut s3, .WindowChanged { info: ui.WindowInfo { w: 860.0, h: 660.0, scale: 2.0, focused: true } })
+        type_str(mut s3, "```txt\ntop")
+        let _ = dispatch_msg(mut s3, .PointerDown {
+            x: 400.0
+            y: s3.layouts[0u64].y - 20.0
+            clicks: 1u32
+            shift: false
+            rect_w: s3.viewport_w
+            rect_h: s3.viewport_h
+        })
+        assert s3.doc.blocks.len() == 2u64
+        assert s3.doc.blocks[0u64].kind == .Paragraph
+        assert s3.doc.blocks[1u64].kind == .CodeBlock { lang: "txt" }
+        assert s3.doc.selection.caret == markdown_b.DocPos { block: 0u64, offset: 0u64 }
+    }
+}

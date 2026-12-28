@@ -1,0 +1,93 @@
+namespace markdown_b.inline_tests
+
+priv fn assert_partition_invariant(text: str, runs: Vec<markdown_b.InlineRun>) {
+    if text.is_empty() {
+        assert runs.is_empty()
+        return
+    }
+    assert !runs.is_empty()
+    assert runs[0u64].start == 0u64
+    let i: u64 = 0u64
+    while i < runs.len() {
+        let r = runs[i]
+        assert r.end > r.start
+        assert r.end <= text.len()
+        if i > 0u64 {
+            assert r.start == runs[i - 1u64].end
+        }
+        i += 1u64
+    }
+    assert runs[runs.len() - 1u64].end == text.len()
+}
+
+priv fn has_run(text: str, runs: Vec<markdown_b.InlineRun>, want: str, style: markdown_b.InlineStyle) -> bool {
+    let i: u64 = 0u64
+    while i < runs.len() {
+        let r = runs[i]
+        if r.style == style && text[r.start..r.end] == want {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "inline empty and plain text" {
+    let empty_runs = markdown_b.parse_inlines("")
+    assert_partition_invariant("", empty_runs)
+
+    let plain = "Just ordinary prose without markers."
+    let runs = markdown_b.parse_inlines(plain)
+    assert_partition_invariant(plain, runs)
+    assert runs.len() == 1u64
+    assert runs[0u64].style == .Plain
+}
+
+test "inline bold, italic, bold-italic, code, and strike" {
+    let s = "Hello **bold** *italic* ***both*** `code *not*` ~~gone~~!"
+    let runs = markdown_b.parse_inlines(s)
+    assert_partition_invariant(s, runs)
+    assert has_run(s, runs, "bold", .Bold)
+    assert has_run(s, runs, "italic", .Italic)
+    assert has_run(s, runs, "both", .BoldItalic)
+    assert has_run(s, runs, "code *not*", .Code)
+    assert has_run(s, runs, "gone", .Strike)
+    assert has_run(s, runs, "**", .Syntax)
+    assert has_run(s, runs, "***", .Syntax)
+    assert has_run(s, runs, "`", .Syntax)
+    assert has_run(s, runs, "~~", .Syntax)
+}
+
+test "inline unclosed and escaped markers remain plain" {
+    let unclosed = "a * b and **open and `unclosed and ~~nope"
+    let runs1 = markdown_b.parse_inlines(unclosed)
+    assert_partition_invariant(unclosed, runs1)
+    let i: u64 = 0u64
+    while i < runs1.len() {
+        assert runs1[i].style == .Plain
+        i += 1u64
+    }
+
+    let escaped = "\\*not italic\\* and \\`not code\\`"
+    let runs2 = markdown_b.parse_inlines(escaped)
+    assert_partition_invariant(escaped, runs2)
+    assert runs2.len() == 1u64
+    assert runs2[0u64].style == .Plain
+}
+
+test "inline handles Portuguese UTF-8 and emoji safely" {
+    let s = "Olá **coração** e *ação* com `código çãé` e 🚀 ~~antigo~~"
+    let runs = markdown_b.parse_inlines(s)
+    assert_partition_invariant(s, runs)
+    assert has_run(s, runs, "coração", .Bold)
+    assert has_run(s, runs, "ação", .Italic)
+    assert has_run(s, runs, "código çãé", .Code)
+    assert has_run(s, runs, "antigo", .Strike)
+}
+
+test "inline italic wrapping bold does not close early" {
+    let s = "*um **dois** três*"
+    let runs = markdown_b.parse_inlines(s)
+    assert_partition_invariant(s, runs)
+    assert has_run(s, runs, "um **dois** três", .Italic)
+}

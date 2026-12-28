@@ -1,0 +1,607 @@
+/// Incremental per-block layout, word wrapping, caret geometry, and hit-testing.
+namespace markdown_b
+
+pub const FACE_ITALIC: u8 = ui.FACE_USER
+pub const FACE_BOLD_ITALIC: u8 = ui.FACE_USER + 1u8
+
+pub const MAX_COL_W: f32 = 720.0
+pub const PAGE_TOP_PAD: f32 = 56.0
+pub const PAGE_BOTTOM_PAD: f32 = 180.0
+pub const INLINE_CODE_PAD: f32 = 2.5
+
+@derive(Copy)
+pub struct BlockMetrics {
+    pub font_pt: f32
+    pub face: u8
+    pub line_h: f32
+    pub top_margin: f32
+    pub bottom_margin: f32
+    pub left_gutter: f32
+    pub pad_x: f32
+    pub pad_y: f32
+    pub header_h: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct VisualSegment {
+    pub start: u64
+    pub end: u64
+    pub x0: f32
+    pub width: f32
+    pub style: InlineStyle
+}
+
+pub struct VisualLine {
+    pub start: u64
+    pub end: u64
+    pub y_rel: f32
+    pub h: f32
+    pub base_x: f32
+    pub segments: Vec<VisualSegment>
+}
+
+pub struct BlockLayout {
+    pub rev: u64
+    pub active: bool
+    pub is_first: bool
+    pub avail_w: f32
+    pub host: u64
+    pub y: f32
+    pub h: f32
+    pub text_x: f32
+    pub text_y: f32
+    pub line_h: f32
+    pub stops: Vec<u64>
+    pub xs: Vec<f32>
+    pub lines: Vec<VisualLine>
+}
+
+@derive(Copy, Eq, Show)
+pub enum HitResult {
+    Pos { pos: DocPos }
+    TaskCheckbox { block: u64 }
+}
+
+pub fn block_metrics(kind: BlockKind, block_idx: u64) -> BlockMetrics {
+    let first_top = block_idx == 0u64
+    match kind {
+        .Heading { level } => {
+            if level == 1u8 {
+                BlockMetrics {
+                    font_pt: 28.0, face: ui.FACE_BOLD, line_h: 36.0
+                    top_margin: if first_top { 0.0 } else { 24.0 }
+                    bottom_margin: 10.0, left_gutter: 0.0, pad_x: 0.0, pad_y: 0.0, header_h: 0.0
+                }
+            } else if level == 2u8 {
+                BlockMetrics {
+                    font_pt: 22.0, face: ui.FACE_BOLD, line_h: 30.0
+                    top_margin: if first_top { 0.0 } else { 20.0 }
+                    bottom_margin: 8.0, left_gutter: 0.0, pad_x: 0.0, pad_y: 0.0, header_h: 0.0
+                }
+            } else {
+                BlockMetrics {
+                    font_pt: 18.0, face: ui.FACE_SEMIBOLD, line_h: 26.0
+                    top_margin: if first_top { 0.0 } else { 16.0 }
+                    bottom_margin: 6.0, left_gutter: 0.0, pad_x: 0.0, pad_y: 0.0, header_h: 0.0
+                }
+            }
+        }
+        .Paragraph => BlockMetrics {
+            font_pt: 16.0, face: ui.FACE_REGULAR, line_h: 26.0
+            top_margin: 0.0, bottom_margin: 10.0, left_gutter: 0.0, pad_x: 0.0, pad_y: 0.0, header_h: 0.0
+        }
+        .BulletItem => BlockMetrics {
+            font_pt: 16.0, face: ui.FACE_REGULAR, line_h: 26.0
+            top_margin: 0.0, bottom_margin: 4.0, left_gutter: 24.0, pad_x: 0.0, pad_y: 0.0, header_h: 0.0
+        }
+        .OrderedItem => BlockMetrics {
+            font_pt: 16.0, face: ui.FACE_REGULAR, line_h: 26.0
+            top_margin: 0.0, bottom_margin: 4.0, left_gutter: 28.0, pad_x: 0.0, pad_y: 0.0, header_h: 0.0
+        }
+        .TaskItem { .. } => BlockMetrics {
+            font_pt: 16.0, face: ui.FACE_REGULAR, line_h: 26.0
+            top_margin: 0.0, bottom_margin: 4.0, left_gutter: 26.0, pad_x: 0.0, pad_y: 0.0, header_h: 0.0
+        }
+        .Quote => BlockMetrics {
+            font_pt: 16.0, face: FACE_ITALIC, line_h: 26.0
+            top_margin: 4.0, bottom_margin: 10.0, left_gutter: 18.0, pad_x: 0.0, pad_y: 0.0, header_h: 0.0
+        }
+        .CodeBlock { lang } => BlockMetrics {
+            font_pt: 14.0, face: ui.FACE_MONO, line_h: 22.0
+            top_margin: 6.0, bottom_margin: 12.0, left_gutter: 0.0, pad_x: 18.0, pad_y: 14.0
+            header_h: if lang.is_empty() { 0.0 } else { 18.0 }
+        }
+        .Rule => BlockMetrics {
+            font_pt: 16.0, face: ui.FACE_REGULAR, line_h: 20.0
+            top_margin: 8.0, bottom_margin: 12.0, left_gutter: 0.0, pad_x: 0.0, pad_y: 0.0, header_h: 0.0
+        }
+    }
+}
+
+/// Returns `(font_pt, face)` for an inline run inside a given block kind.
+pub fn run_font(kind: BlockKind, style: InlineStyle) -> (f32, u8) {
+    let bm = block_metrics(kind, 1u64)
+    if kind is .CodeBlock { .. } {
+        return (14.0, ui.FACE_MONO)
+    }
+    let is_heading = kind is .Heading { .. }
+    match style {
+        .Plain | .Strike => (bm.font_pt, bm.face)
+        .Syntax => {
+            let f = if is_heading { ui.FACE_REGULAR } else { ui.FACE_MONO }
+            let pt = if bm.font_pt > 16.0 { bm.font_pt * 0.72 } else { bm.font_pt * 0.88 }
+            (pt, f)
+        }
+        .Bold => (bm.font_pt, ui.FACE_BOLD)
+        .Italic => (bm.font_pt, FACE_ITALIC)
+        .BoldItalic => (bm.font_pt, FACE_BOLD_ITALIC)
+        .Code => {
+            let pt = if bm.font_pt > 16.0 { bm.font_pt * 0.82 } else { 14.0 }
+            (pt, ui.FACE_MONO)
+        }
+    }
+}
+
+priv fn fallback_advance(cluster: str, size_pt: f32) -> f32 {
+    let cols = std.text.grapheme_width(cluster)
+    let w = if cols == 0u64 { 0.0 } else { cols.to_f32() * size_pt * 0.55 }
+    w
+}
+
+/// Appends grapheme stops in `start..end` and cumulative X positions (excluding `start`'s own
+/// stop, which is assumed to already exist in `stops_out`/`xs_out` at `pen_x`).
+priv fn measure_run_offsets(
+    text: str,
+    start: u64,
+    end: u64,
+    size_pt: f32,
+    face: u8,
+    host: u64,
+    pen_x: f32,
+    mut stops_out: Vec<u64>,
+    mut xs_out: Vec<f32>,
+) -> f32 needs { ui.WindowHost } {
+    if end <= start { return pen_x }
+    let sub = text[start..end]
+    let local_stops: Vec<u64> = []
+    let at: u64 = 0u64
+    local_stops.push(0u64)
+    let sub_bytes: [u8] = sub
+    while at < sub_bytes.len() {
+        let next = ui.next_utf8_cluster(sub_bytes, at, sub_bytes.len())
+        at = if next > at { next } else { at + 1u64 }
+        local_stops.push(at)
+    }
+    let count = local_stops.len()
+    let local_xs: Vec<f32> = []
+    let measured = false
+    if host != 0u64 && size_pt > 0.0 {
+        let face_key = ui.Font.sized(size_pt, face).face.to_u64()
+        let got = ui.host_field_offsets(host, std.bytes.of_str(sub), size_pt, face_key, local_stops, mut local_xs)
+        if got == count {
+            measured = true
+        } else {
+            local_xs.clear()
+        }
+    }
+    if !measured {
+        let acc: f32 = 0.0
+        local_xs.push(0.0)
+        let k: u64 = 1u64
+        while k < count {
+            acc += fallback_advance(sub[local_stops[k - 1u64]..local_stops[k]], size_pt)
+            local_xs.push(acc)
+            k += 1u64
+        }
+    }
+    let k: u64 = 1u64
+    while k < count {
+        stops_out.push(start + local_stops[k])
+        xs_out.push(pen_x + local_xs[k])
+        k += 1u64
+    }
+    pen_x + local_xs[count - 1u64]
+}
+
+priv fn push_collapsed_stops(text: str, start: u64, end: u64, pen_x: f32, mut stops_out: Vec<u64>, mut xs_out: Vec<f32>) {
+    if end <= start { return }
+    let sub = text[start..end]
+    let sub_bytes: [u8] = sub
+    let at: u64 = 0u64
+    while at < sub_bytes.len() {
+        let next = ui.next_utf8_cluster(sub_bytes, at, sub_bytes.len())
+        at = if next > at { next } else { at + 1u64 }
+        stops_out.push(start + at)
+        xs_out.push(pen_x)
+    }
+}
+
+priv fn stop_index_for_byte(stops: Vec<u64>, byte: u64) -> u64 {
+    let n = stops.len()
+    if n == 0u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi = n
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if stops[mid] <= byte { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn x_for_byte(stops: Vec<u64>, xs: Vec<f32>, byte: u64) -> f32 {
+    if xs.is_empty() { return 0.0 }
+    xs[stop_index_for_byte(stops, byte)]
+}
+
+priv fn build_line_segments(
+    runs: Vec<InlineRun>,
+    active: bool,
+    stops: Vec<u64>,
+    xs: Vec<f32>,
+    line_start: u64,
+    line_end: u64,
+    line_base_x: f32,
+) -> Vec<VisualSegment> {
+    let segs: Vec<VisualSegment> = []
+    if line_end <= line_start { return segs }
+    let i: u64 = 0u64
+    while i < runs.len() {
+        let r = runs[i]
+        i += 1u64
+        if r.end <= line_start || r.start >= line_end { continue }
+        if !active && r.style is .Syntax { continue }
+        let s = if r.start < line_start { line_start } else { r.start }
+        let e = if r.end > line_end { line_end } else { r.end }
+        if e <= s { continue }
+        let x0 = x_for_byte(stops, xs, s) - line_base_x
+        let x1 = x_for_byte(stops, xs, e) - line_base_x
+        let w = ui.nonneg_f32(x1 - x0)
+        segs.push(VisualSegment { start: s, end: e, x0, width: w, style: r.style })
+    }
+    segs
+}
+
+priv fn is_break_space(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn wrap_range_into_lines(
+    text: str,
+    stops: Vec<u64>,
+    xs: Vec<f32>,
+    range_start_idx: u64,
+    range_end_idx: u64,
+    avail_w: f32,
+    line_h: f32,
+    runs: Vec<InlineRun>,
+    active: bool,
+    is_code: bool,
+    y_acc: f32,
+    mut lines_out: Vec<VisualLine>,
+) -> f32 {
+    if range_end_idx <= range_start_idx {
+        let b = stops[range_start_idx]
+        lines_out.push(VisualLine {
+            start: b, end: b, y_rel: y_acc, h: line_h, base_x: xs[range_start_idx], segments: []
+        })
+        return y_acc + line_h
+    }
+    let y = y_acc
+    let max_w = if avail_w < 24.0 { 24.0 } else { avail_w }
+    let line_i = range_start_idx
+    while line_i < range_end_idx {
+        let base_x = xs[line_i]
+        let last_space_after: Option<u64> = .None
+        let cur = line_i + 1u64
+        while cur <= range_end_idx {
+            let w = xs[cur] - base_x
+            let prev_byte = stops[cur - 1u64]
+            if w > max_w && cur > line_i + 1u64 {
+                break
+            }
+            if prev_byte < text.len() && is_break_space(text.byte(prev_byte)) {
+                last_space_after = .Some(cur)
+            }
+            cur += 1u64
+        }
+        let next_i = if cur > range_end_idx {
+            range_end_idx
+        } else {
+            match last_space_after {
+                .Some(sp_i) => if sp_i > line_i { sp_i } else { cur - 1u64 }
+                .None => if cur > line_i + 1u64 { cur - 1u64 } else { line_i + 1u64 }
+            }
+        }
+        let ls = stops[line_i]
+        let le = stops[next_i]
+        let segs: Vec<VisualSegment> = if is_code {
+            let w = ui.nonneg_f32(xs[next_i] - base_x)
+            if le > ls { [VisualSegment { start: ls, end: le, x0: 0.0, width: w, style: .Plain }] } else { [] }
+        } else {
+            build_line_segments(runs, active, stops, xs, ls, le, base_x)
+        }
+        lines_out.push(VisualLine {
+            start: ls, end: le, y_rel: y, h: line_h, base_x, segments: move segs
+        })
+        y += line_h
+        line_i = next_i
+    }
+    y
+}
+
+/// Computes visual layout for a single block.
+pub fn layout_block(block: Block, block_idx: u64, active: bool, col_w: f32, host: u64, y: f32) -> BlockLayout needs { ui.WindowHost } {
+    let bm = block_metrics(block.kind, block_idx)
+    let text_x = bm.left_gutter + bm.pad_x
+    let text_y = bm.top_margin + bm.pad_y + bm.header_h
+    let avail_w = ui.nonneg_f32(col_w - text_x - bm.pad_x)
+
+    if block.kind is .Rule {
+        let lines: Vec<VisualLine> = [VisualLine { start: 0u64, end: 0u64, y_rel: 0.0, h: bm.line_h, base_x: 0.0, segments: [] }]
+        return BlockLayout {
+            rev: block.rev, active, is_first: block_idx == 0u64, avail_w: col_w, host, y
+            h: bm.top_margin + bm.line_h + bm.bottom_margin
+            text_x: 0.0, text_y: bm.top_margin, line_h: bm.line_h
+            stops: [0u64], xs: [0.0], lines: move lines
+        }
+    }
+
+    let stops: Vec<u64> = [0u64]
+    let xs: Vec<f32> = [0.0]
+    let lines: Vec<VisualLine> = []
+    let y_rel: f32 = 0.0
+
+    if block.kind is .CodeBlock { .. } {
+        let text = block.text
+        let n = text.len()
+        let line_start: u64 = 0u64
+        let pen_x: f32 = 0.0
+        while line_start <= n {
+            let line_end = line_start
+            while line_end < n && text.byte(line_end) != '\n' {
+                line_end += 1u64
+            }
+            let r_start_idx = stops.len() - 1u64
+            let _ = measure_run_offsets(text, line_start, line_end, bm.font_pt, bm.face, host, pen_x, mut stops, mut xs)
+            let r_end_idx = stops.len() - 1u64
+            let empty_runs: Vec<InlineRun> = []
+            y_rel = wrap_range_into_lines(text, stops, xs, r_start_idx, r_end_idx, avail_w, bm.line_h, empty_runs, active, true, y_rel, mut lines)
+            if line_end == n { break }
+            // Reset base pen for next hard line past the `\n`.
+            pen_x = 0.0
+            stops.push(line_end + 1u64)
+            xs.push(0.0)
+            line_start = line_end + 1u64
+        }
+    } else {
+        let runs = parse_inlines(block.text)
+        let pen_x: f32 = 0.0
+        let i: u64 = 0u64
+        while i < runs.len() {
+            let r = runs[i]
+            if !active && r.style is .Syntax {
+                push_collapsed_stops(block.text, r.start, r.end, pen_x, mut stops, mut xs)
+            } else {
+                let (pt, face) = run_font(block.kind, r.style)
+                let add_pad = r.style is .Code
+                if add_pad { pen_x += INLINE_CODE_PAD }
+                pen_x = measure_run_offsets(block.text, r.start, r.end, pt, face, host, pen_x, mut stops, mut xs)
+                if add_pad { pen_x += INLINE_CODE_PAD }
+            }
+            i += 1u64
+        }
+        let end_idx = stops.len() - 1u64
+        y_rel = wrap_range_into_lines(block.text, stops, xs, 0u64, end_idx, avail_w, bm.line_h, runs, active, false, 0.0, mut lines)
+    }
+
+    let h = bm.top_margin + bm.pad_y + bm.header_h + y_rel + bm.pad_y + bm.bottom_margin
+    BlockLayout {
+        rev: block.rev, active, is_first: block_idx == 0u64, avail_w: col_w, host, y, h
+        text_x, text_y, line_h: bm.line_h
+        stops: move stops, xs: move xs, lines: move lines
+    }
+}
+
+/// Incrementally re-computes layouts for dirty, toggled-active, or resized blocks and returns total doc height.
+pub fn sync_layouts(doc: Document, mut layouts: Vec<BlockLayout>, col_w: f32, host: u64) -> f32 needs { ui.WindowHost } {
+    let active_b = doc.selection.caret.block
+    let next: Vec<BlockLayout> = Vec.with_capacity<BlockLayout>(doc.blocks.len())
+    let old_len = layouts.len()
+    let y: f32 = PAGE_TOP_PAD
+    let i: u64 = 0u64
+    while i < doc.blocks.len() {
+        let block = doc.blocks[i]
+        let is_active = i == active_b
+        let reuse = false
+        if i < old_len {
+            let old = layouts[i]
+            if old.rev == block.rev && old.active == is_active && old.is_first == (i == 0u64) && old.avail_w == col_w && old.host == host {
+                reuse = true
+            }
+        }
+        if reuse {
+            let bl = layouts[i].clone()
+            bl.y = y
+            y += bl.h
+            next.push(move bl)
+        } else {
+            let bl = layout_block(block, i, is_active, col_w, host, y)
+            y += bl.h
+            next.push(move bl)
+        }
+        i += 1u64
+    }
+    layouts = move next
+    y + PAGE_BOTTOM_PAD
+}
+
+/// Finds the visual line index inside `bl` containing byte offset `off`.
+pub fn visual_line_for_offset(bl: BlockLayout, off: u64) -> u64 {
+    let n = bl.lines.len()
+    if n == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while i < n {
+        let vl = bl.lines[i]
+        let is_last = i + 1u64 == n
+        if off >= vl.start && (off < vl.end || (is_last && off <= vl.end)) {
+            return i
+        }
+        // Handle soft-wrap boundary: prefer the start of next line when offset equals vl.end.
+        if off == vl.end && i + 1u64 < n && bl.lines[i + 1u64].start != off {
+            return i
+        }
+        i += 1u64
+    }
+    n - 1u64
+}
+
+/// Returns `(x_in_col, doc_y, line_h)` for `pos`.
+pub fn caret_rect(layouts: Vec<BlockLayout>, pos: DocPos) -> (f32, f32, f32) {
+    if layouts.is_empty() { return (0.0, PAGE_TOP_PAD, 26.0) }
+    let b = if pos.block >= layouts.len() { layouts.len() - 1u64 } else { pos.block }
+    let bl = layouts[b]
+    let li = visual_line_for_offset(bl, pos.offset)
+    let vl = bl.lines[li]
+    let x = bl.text_x + ui.nonneg_f32(x_for_byte(bl.stops, bl.xs, pos.offset) - vl.base_x)
+    (x, bl.y + bl.text_y + vl.y_rel, vl.h)
+}
+
+priv fn nearest_byte_on_line(bl: BlockLayout, vl: VisualLine, target_local_x: f32) -> u64 {
+    let target_x = vl.base_x + ui.nonneg_f32(target_local_x)
+    let i_lo = stop_index_for_byte(bl.stops, vl.start)
+    let i_hi = stop_index_for_byte(bl.stops, vl.end)
+    if i_hi <= i_lo { return vl.start }
+    let best_i = i_lo
+    let best_d = std.f32.abs(target_x - bl.xs[i_lo])
+    let i = i_lo + 1u64
+    while i <= i_hi {
+        let d = std.f32.abs(target_x - bl.xs[i])
+        if d < best_d {
+            best_d = d
+            best_i = i
+        }
+        i += 1u64
+    }
+    bl.stops[best_i]
+}
+
+/// Returns true if `(col_x, doc_y)` falls on a `TaskItem`'s checkbox gutter.
+pub fn is_task_checkbox_hit(doc: Document, layouts: Vec<BlockLayout>, col_x: f32, doc_y: f32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < layouts.len() && i < doc.blocks.len() {
+        let bl = layouts[i]
+        if doc_y >= bl.y && doc_y < bl.y + bl.h {
+            if doc.blocks[i].kind is .TaskItem { .. } {
+                let first_top = bl.y + bl.text_y
+                if col_x >= 0.0 && col_x <= bl.text_x && doc_y >= first_top && doc_y <= first_top + bl.line_h {
+                    return .Some(i)
+                }
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Hit-tests `(col_x, doc_y)` against block layouts and returns either a checkbox hit or a `DocPos`.
+pub fn hit_test(doc: Document, layouts: Vec<BlockLayout>, col_x: f32, doc_y: f32) -> HitResult {
+    if layouts.is_empty() || doc.blocks.is_empty() {
+        return .Pos { pos: DocPos { block: 0u64, offset: 0u64 } }
+    }
+    if doc_y < layouts[0u64].y {
+        return .Pos { pos: DocPos { block: 0u64, offset: 0u64 } }
+    }
+    let last_b = layouts.len() - 1u64
+    let last_bl = layouts[last_b]
+    if doc_y >= last_bl.y + last_bl.h {
+        let end_off = doc.blocks[last_b].text.len()
+        return .Pos { pos: DocPos { block: last_b, offset: end_off } }
+    }
+    let i: u64 = 0u64
+    while i < layouts.len() {
+        let bl = layouts[i]
+        if doc_y >= bl.y && doc_y < bl.y + bl.h {
+            if doc.blocks[i].kind is .TaskItem { .. } {
+                let first_top = bl.y + bl.text_y
+                if col_x >= 0.0 && col_x < bl.text_x - 2.0 && doc_y >= first_top && doc_y <= first_top + bl.line_h {
+                    return .TaskCheckbox { block: i }
+                }
+            }
+            let rel_y = doc_y - (bl.y + bl.text_y)
+            let li: u64 = 0u64
+            if rel_y > 0.0 {
+                let k: u64 = 0u64
+                while k < bl.lines.len() {
+                    let vl = bl.lines[k]
+                    if rel_y >= vl.y_rel && rel_y < vl.y_rel + vl.h {
+                        li = k
+                        break
+                    }
+                    li = k
+                    k += 1u64
+                }
+            }
+            let off = nearest_byte_on_line(bl, bl.lines[li], col_x - bl.text_x)
+            return .Pos { pos: DocPos { block: i, offset: off } }
+        }
+        i += 1u64
+    }
+    .Pos { pos: DocPos { block: last_b, offset: doc.blocks[last_b].text.len() } }
+}
+
+/// Moves vertically by one visual line, preserving `preferred_x` across lines and blocks.
+pub fn move_vertical(doc: Document, layouts: Vec<BlockLayout>, pos: DocPos, down: bool, preferred_x: f32) -> DocPos {
+    if layouts.is_empty() { return pos }
+    let b = if pos.block >= layouts.len() { layouts.len() - 1u64 } else { pos.block }
+    let bl = layouts[b]
+    let li = visual_line_for_offset(bl, pos.offset)
+    if down {
+        if li + 1u64 < bl.lines.len() {
+            let vl = bl.lines[li + 1u64]
+            return DocPos { block: b, offset: nearest_byte_on_line(bl, vl, preferred_x - bl.text_x) }
+        }
+        if b + 1u64 < layouts.len() {
+            let nb = b + 1u64
+            let nbl = layouts[nb]
+            let nvl = nbl.lines[0u64]
+            return DocPos { block: nb, offset: nearest_byte_on_line(nbl, nvl, preferred_x - nbl.text_x) }
+        }
+        return DocPos { block: b, offset: doc.blocks[b].text.len() }
+    } else {
+        if li > 0u64 {
+            let vl = bl.lines[li - 1u64]
+            return DocPos { block: b, offset: nearest_byte_on_line(bl, vl, preferred_x - bl.text_x) }
+        }
+        if b > 0u64 {
+            let pb = b - 1u64
+            let pbl = layouts[pb]
+            let pvl = pbl.lines[pbl.lines.len() - 1u64]
+            return DocPos { block: pb, offset: nearest_byte_on_line(pbl, pvl, preferred_x - pbl.text_x) }
+        }
+        return DocPos { block: 0u64, offset: 0u64 }
+    }
+}
+
+/// Returns the start or end offset of the visual line containing `pos`.
+pub fn line_edge(layouts: Vec<BlockLayout>, pos: DocPos, end: bool) -> DocPos {
+    if layouts.is_empty() { return pos }
+    let b = if pos.block >= layouts.len() { layouts.len() - 1u64 } else { pos.block }
+    let bl = layouts[b]
+    let li = visual_line_for_offset(bl, pos.offset)
+    let vl = bl.lines[li]
+    DocPos { block: b, offset: if end { vl.end } else { vl.start } }
+}
+
+/// Adjusts `scroll_y` with a 48 pt margin so the caret remains comfortably visible.
+pub fn ensure_caret_visible(layouts: Vec<BlockLayout>, caret: DocPos, viewport_h: f32, total_h: f32, mut scroll_y: f32) {
+    let (_, cy, ch) = caret_rect(layouts, caret)
+    let margin: f32 = 48.0
+    if cy - margin < scroll_y {
+        scroll_y = cy - margin
+    } else if cy + ch + margin > scroll_y + viewport_h {
+        scroll_y = cy + ch + margin - viewport_h
+    }
+    let max_scroll = ui.nonneg_f32(total_h - viewport_h)
+    scroll_y = std.num.clamp<f32>(scroll_y, 0.0, max_scroll)
+}

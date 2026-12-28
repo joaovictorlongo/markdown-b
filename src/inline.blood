@@ -1,0 +1,237 @@
+/// Pure inline Markdown scanner partitioning prose text into contiguous styled byte runs.
+namespace markdown_b
+
+@derive(Copy, Eq, Show)
+pub enum InlineStyle {
+    Plain
+    Syntax
+    Bold
+    Italic
+    BoldItalic
+    Code
+    Strike
+}
+
+@derive(Copy, Eq, Show)
+pub struct InlineRun {
+    pub start: u64
+    pub end: u64
+    pub style: InlineStyle
+}
+
+priv fn push_run(mut out: Vec<InlineRun>, start: u64, end: u64, style: InlineStyle) {
+    if end <= start { return }
+    let len = out.len()
+    if len > 0u64 {
+        let last = out[len - 1u64]
+        if last.style == style && last.end == start {
+            out[len - 1u64] = InlineRun { start: last.start, end, style }
+            return
+        }
+    }
+    out.push(InlineRun { start, end, style })
+}
+
+priv fn is_escapable(b: u8) -> bool {
+    b == '*' || b == '`' || b == '~' || b == '\\'
+}
+
+priv fn is_inline_special(b: u8) -> bool {
+    b == '*' || b == '`' || b == '~' || b == '\\'
+}
+
+priv fn find_close_backtick(text: str, from: u64, n: u64) -> Option<u64> {
+    let j = from
+    while j < n {
+        let b = text.byte(j)
+        if b == '`' {
+            return if j > from { .Some(j) } else { .None }
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn find_close_triple_star(text: str, from: u64, n: u64) -> Option<u64> {
+    let j = from
+    while j + 2u64 < n {
+        let b = text.byte(j)
+        if b == '\\' && j + 1u64 < n {
+            j += 2u64
+            continue
+        }
+        if b == '`' {
+            if find_close_backtick(text, j + 1u64, n) is .Some(end_tick) {
+                j = end_tick + 1u64
+                continue
+            }
+        }
+        if b == '*' && text.byte(j + 1u64) == '*' && text.byte(j + 2u64) == '*' {
+            if j > from && text.byte(j - 1u64) != ' ' {
+                return .Some(j)
+            }
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn find_close_double(text: str, from: u64, n: u64, ch: u8) -> Option<u64> {
+    let j = from
+    while j + 1u64 < n {
+        let b = text.byte(j)
+        if b == '\\' && j + 1u64 < n {
+            j += 2u64
+            continue
+        }
+        if b == '`' {
+            if find_close_backtick(text, j + 1u64, n) is .Some(end_tick) {
+                j = end_tick + 1u64
+                continue
+            }
+        }
+        if b == ch && text.byte(j + 1u64) == ch {
+            if j > from && text.byte(j - 1u64) != ' ' {
+                return .Some(j)
+            }
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn find_close_single_star(text: str, from: u64, n: u64) -> Option<u64> {
+    let j = from
+    while j < n {
+        let b = text.byte(j)
+        if b == '\\' && j + 1u64 < n {
+            j += 2u64
+            continue
+        }
+        if b == '`' {
+            if find_close_backtick(text, j + 1u64, n) is .Some(end_tick) {
+                j = end_tick + 1u64
+                continue
+            }
+        }
+        if b == '*' {
+            if j + 1u64 < n && text.byte(j + 1u64) == '*' {
+                // Skip **...** span inside italic text so inner bold does not close * prematurely.
+                if j + 2u64 < n && text.byte(j + 2u64) != ' ' {
+                    if find_close_double(text, j + 2u64, n, '*') is .Some(end_bold) {
+                        j = end_bold + 2u64
+                        continue
+                    }
+                }
+                j += 2u64
+                continue
+            }
+            if j > from && text.byte(j - 1u64) != ' ' {
+                return .Some(j)
+            }
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Scans inline Markdown syntax in `text` into a complete, contiguous, non-overlapping partition
+/// of `0..text.len()`. Empty strings return `[]`. Unclosed delimiters remain `.Plain`.
+pub fn parse_inlines(text: str) -> Vec<InlineRun> {
+    let out: Vec<InlineRun> = []
+    let n = text.len()
+    if n == 0u64 { return out }
+
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+
+        if b == '\\' && i + 1u64 < n && is_escapable(text.byte(i + 1u64)) {
+            push_run(mut out, i, i + 2u64, .Plain)
+            i += 2u64
+            continue
+        }
+
+        if b == '`' {
+            if find_close_backtick(text, i + 1u64, n) is .Some(close) {
+                push_run(mut out, i, i + 1u64, .Syntax)
+                push_run(mut out, i + 1u64, close, .Code)
+                push_run(mut out, close, close + 1u64, .Syntax)
+                i = close + 1u64
+                continue
+            }
+            push_run(mut out, i, i + 1u64, .Plain)
+            i += 1u64
+            continue
+        }
+
+        if b == '*' && i + 2u64 < n && text.byte(i + 1u64) == '*' && text.byte(i + 2u64) == '*' {
+            if i + 3u64 < n && text.byte(i + 3u64) != ' ' {
+                if find_close_triple_star(text, i + 3u64, n) is .Some(close) {
+                    push_run(mut out, i, i + 3u64, .Syntax)
+                    push_run(mut out, i + 3u64, close, .BoldItalic)
+                    push_run(mut out, close, close + 3u64, .Syntax)
+                    i = close + 3u64
+                    continue
+                }
+            }
+            push_run(mut out, i, i + 1u64, .Plain)
+            i += 1u64
+            continue
+        }
+
+        if b == '*' && i + 1u64 < n && text.byte(i + 1u64) == '*' {
+            if i + 2u64 < n && text.byte(i + 2u64) != ' ' {
+                if find_close_double(text, i + 2u64, n, '*') is .Some(close) {
+                    push_run(mut out, i, i + 2u64, .Syntax)
+                    push_run(mut out, i + 2u64, close, .Bold)
+                    push_run(mut out, close, close + 2u64, .Syntax)
+                    i = close + 2u64
+                    continue
+                }
+            }
+            push_run(mut out, i, i + 1u64, .Plain)
+            i += 1u64
+            continue
+        }
+
+        if b == '~' && i + 1u64 < n && text.byte(i + 1u64) == '~' {
+            if i + 2u64 < n && text.byte(i + 2u64) != ' ' {
+                if find_close_double(text, i + 2u64, n, '~') is .Some(close) {
+                    push_run(mut out, i, i + 2u64, .Syntax)
+                    push_run(mut out, i + 2u64, close, .Strike)
+                    push_run(mut out, close, close + 2u64, .Syntax)
+                    i = close + 2u64
+                    continue
+                }
+            }
+            push_run(mut out, i, i + 1u64, .Plain)
+            i += 1u64
+            continue
+        }
+
+        if b == '*' {
+            if i + 1u64 < n && text.byte(i + 1u64) != ' ' && text.byte(i + 1u64) != '*' {
+                if find_close_single_star(text, i + 1u64, n) is .Some(close) {
+                    push_run(mut out, i, i + 1u64, .Syntax)
+                    push_run(mut out, i + 1u64, close, .Italic)
+                    push_run(mut out, close, close + 1u64, .Syntax)
+                    i = close + 1u64
+                    continue
+                }
+            }
+            push_run(mut out, i, i + 1u64, .Plain)
+            i += 1u64
+            continue
+        }
+
+        let start = i
+        i += 1u64
+        while i < n && !is_inline_special(text.byte(i)) {
+            i += 1u64
+        }
+        push_run(mut out, start, i, .Plain)
+    }
+
+    out
+}

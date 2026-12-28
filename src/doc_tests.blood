@@ -1,0 +1,283 @@
+namespace markdown_b.doc_tests
+
+priv fn type_chars(mut doc: markdown_b.Document, s: str, mut t: u64) {
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let next = ui.next_utf8_cluster(bytes, i, bytes.len())
+        doc.insert_text(s[i..next].clone(), t)
+        t += 10_000_000u64
+        i = next
+    }
+}
+
+test "markdown round-trip covers all block kinds" {
+    let src = "# Title\n\n## Subtitle\n\n### Section\n\nA paragraph with **bold**.\n\n- one\n- two\n\n1. first\n2. second\n\n- [ ] todo\n- [x] done\n\n> quoted line\n\n```blood\nlet x = 1\n```\n\n---\n\nend\n"
+    let doc = markdown_b.Document.from_markdown(src)
+    assert !doc.dirty
+    assert doc.blocks.len() == 14u64
+    assert doc.blocks[0u64].kind == .Heading { level: 1u8 }
+    assert doc.blocks[1u64].kind == .Heading { level: 2u8 }
+    assert doc.blocks[2u64].kind == .Heading { level: 3u8 }
+    assert doc.blocks[3u64].kind == .Paragraph
+    assert doc.blocks[4u64].kind == .BulletItem
+    assert doc.blocks[5u64].kind == .BulletItem
+    assert doc.blocks[6u64].kind == .OrderedItem
+    assert doc.blocks[7u64].kind == .OrderedItem
+    assert doc.ordered_number(6u64) == 1u64
+    assert doc.ordered_number(7u64) == 2u64
+    assert doc.blocks[8u64].kind == .TaskItem { done: false }
+    assert doc.blocks[9u64].kind == .TaskItem { done: true }
+    assert doc.blocks[10u64].kind == .Quote
+    assert doc.blocks[11u64].kind == .CodeBlock { lang: "blood" }
+    assert doc.blocks[11u64].text == "let x = 1"
+    assert doc.blocks[12u64].kind == .Rule
+    assert doc.blocks[13u64].kind == .Paragraph
+    // Actually count blocks carefully:
+    // 0 H1, 1 H2, 2 H3, 3 Para, 4 Bullet, 5 Bullet, 6 Ordered, 7 Ordered, 8 Task(false), 9 Task(true), 10 Quote, 11 CodeBlock, 12 Rule, 13 end -> 14 blocks!
+    assert doc.to_markdown() == src
+}
+
+test "live space triggers convert paragraphs and bullets cleanly" {
+    let d1 = markdown_b.Document.empty()
+    let t: u64 = 1u64
+    type_chars(mut d1, "# Hello", mut t)
+    assert d1.blocks[0u64].kind == .Heading { level: 1u8 }
+    assert d1.blocks[0u64].text == "Hello"
+
+    let d2 = markdown_b.Document.empty()
+    type_chars(mut d2, "## Two", mut t)
+    assert d2.blocks[0u64].kind == .Heading { level: 2u8 }
+    assert d2.blocks[0u64].text == "Two"
+
+    let d3 = markdown_b.Document.empty()
+    type_chars(mut d3, "### Three", mut t)
+    assert d3.blocks[0u64].kind == .Heading { level: 3u8 }
+    assert d3.blocks[0u64].text == "Three"
+
+    let db = markdown_b.Document.empty()
+    type_chars(mut db, "- [ ] task", mut t)
+    assert db.blocks[0u64].kind == .TaskItem { done: false }
+    assert db.blocks[0u64].text == "task"
+
+    let dbx = markdown_b.Document.empty()
+    type_chars(mut dbx, "* [x] done", mut t)
+    assert dbx.blocks[0u64].kind == .TaskItem { done: true }
+    assert dbx.blocks[0u64].text == "done"
+
+    let do_ = markdown_b.Document.empty()
+    type_chars(mut do_, "42. item", mut t)
+    assert do_.blocks[0u64].kind == .OrderedItem
+    assert do_.blocks[0u64].text == "item"
+    assert do_.ordered_number(0u64) == 1u64
+
+    let dq = markdown_b.Document.empty()
+    type_chars(mut dq, "> quote", mut t)
+    assert dq.blocks[0u64].kind == .Quote
+    assert dq.blocks[0u64].text == "quote"
+
+    let dc = markdown_b.Document.empty()
+    type_chars(mut dc, "``` ", mut t)
+    assert dc.blocks[0u64].kind == .CodeBlock { lang: "" }
+    assert dc.blocks[0u64].text == ""
+
+    let dj = markdown_b.Document.empty()
+    type_chars(mut dj, "```json ", mut t)
+    assert dj.blocks[0u64].kind == .CodeBlock { lang: "json" }
+    assert dj.blocks[0u64].text == ""
+}
+
+test "dead-key commits for quotes, accents, and json code fence work cleanly" {
+    let doc = markdown_b.Document.empty()
+    let t: u64 = 1u64
+    // Simulates US-International / Brazilian dead-key multi-char commits.
+    doc.insert_text("``", t)
+    doc.insert_text("`j", t + 10_000_000u64)
+    doc.insert_text("son", t + 20_000_000u64)
+    doc.press_enter(false, t + 30_000_000u64)
+    assert doc.blocks[0u64].kind == .CodeBlock { lang: "json" }
+
+    doc.insert_text("{\"chave\": 'áãéçê'}", t + 40_000_000u64)
+    assert doc.blocks[0u64].text == "{\"chave\": 'áãéçê'}"
+    assert doc.to_markdown() == "```json\n{\"chave\": 'áãéçê'}\n```\n"
+}
+
+test "enter, code block indent, fence close, rule, and backspace semantics" {
+    let doc = markdown_b.Document.empty()
+    let t: u64 = 100u64
+    type_chars(mut doc, "# Title", mut t)
+    doc.press_enter(false, t)
+    assert doc.blocks.len() == 2u64
+    assert doc.blocks[1u64].kind == .Paragraph
+
+    type_chars(mut doc, "- first", mut t)
+    doc.press_enter(false, t)
+    assert doc.blocks[2u64].kind == .BulletItem
+    type_chars(mut doc, "second", mut t)
+    doc.press_enter(false, t)
+    // Pressing Enter on empty BulletItem exits back to Paragraph.
+    doc.press_enter(false, t)
+    assert doc.blocks[3u64].kind == .Paragraph
+
+    type_chars(mut doc, "---", mut t)
+    doc.press_enter(false, t)
+    assert doc.blocks[3u64].kind == .Rule
+    assert doc.blocks[4u64].kind == .Paragraph
+
+    type_chars(mut doc, "```rust", mut t)
+    doc.press_enter(false, t)
+    assert doc.blocks[4u64].kind == .CodeBlock { lang: "rust" }
+    type_chars(mut doc, "fn main() {", mut t)
+    doc.press_enter(false, t)
+    doc.press_tab(false, t)
+    type_chars(mut doc, "let a = 1", mut t)
+    doc.press_enter(false, t)
+    // Auto-indents to 2 spaces.
+    assert doc.blocks[4u64].text.ends_with("\n  ")
+    doc.press_tab(true, t)
+    assert doc.blocks[4u64].text.ends_with("\n")
+    type_chars(mut doc, "```", mut t)
+    doc.press_enter(false, t)
+    assert doc.blocks[4u64].text == "fn main() {\n  let a = 1"
+    assert doc.blocks.len() == 6u64
+    assert doc.blocks[5u64].kind == .Paragraph
+
+    // Backspace at offset 0 on heading unformats to paragraph first, then merges.
+    doc.selection = markdown_b.Selection.collapsed(markdown_b.DocPos { block: 1u64, offset: 0u64 })
+    doc.press_backspace(.Grapheme, t)
+    assert doc.blocks[1u64].kind == .Paragraph
+    assert doc.blocks[1u64].text == "first"
+    doc.press_backspace(.Grapheme, t)
+    assert doc.blocks[0u64].text == "Titlefirst"
+}
+
+test "undo reverts live trigger cleanly and redo restores it" {
+    let doc = markdown_b.Document.empty()
+    let t: u64 = 1u64
+    doc.insert_text("#", t)
+    doc.insert_text(" ", t + 10_000_000u64)
+    assert doc.blocks[0u64].kind == .Heading { level: 1u8 }
+    assert doc.blocks[0u64].text == ""
+
+    assert doc.undo()
+    assert doc.blocks[0u64].kind == .Paragraph
+    assert doc.blocks[0u64].text == "# "
+
+    assert doc.redo()
+    assert doc.blocks[0u64].kind == .Heading { level: 1u8 }
+}
+
+test "wrap_inline toggles bold/italic/code and multi-block selection serializes" {
+    let doc = markdown_b.Document.from_markdown("hello world\n\nsecond line\n")
+    doc.selection = markdown_b.Selection {
+        anchor: markdown_b.DocPos { block: 0u64, offset: 6u64 }
+        caret: markdown_b.DocPos { block: 0u64, offset: 11u64 }
+    }
+    doc.wrap_inline("**", 10u64)
+    assert doc.blocks[0u64].text == "hello **world**"
+    doc.wrap_inline("**", 20u64)
+    assert doc.blocks[0u64].text == "hello world"
+
+    doc.select_all()
+    assert doc.selected_text() == "hello world\n\nsecond line"
+    doc.press_backspace(.Grapheme, 30u64)
+    assert doc.to_markdown() == ""
+}
+
+test "empty document serializes to empty string and paste parses markdown" {
+    let empty = markdown_b.Document.empty()
+    assert empty.to_markdown() == ""
+
+    let doc = markdown_b.Document.empty()
+    doc.paste_text("# Pasted\n\n- a\n- b", 1u64)
+    assert doc.blocks.len() == 3u64
+    assert doc.blocks[0u64].kind == .Heading { level: 1u8 }
+    assert doc.blocks[1u64].kind == .BulletItem
+    assert doc.blocks[2u64].kind == .BulletItem
+    assert doc.blocks[2u64].text == "b"
+}
+
+test "code block triple-enter, empty double-enter, and exit_block undo/reuse semantics" {
+    // Non-indented: Enter #1 newline, Enter #2 single blank line, Enter #3 trims & exits.
+    let d1 = markdown_b.Document.empty()
+    let t: u64 = 1u64
+    type_chars(mut d1, "```json", mut t)
+    d1.press_enter(false, t)
+    type_chars(mut d1, "{\"a\": 1}", mut t)
+    d1.press_enter(false, t)
+    assert d1.blocks.len() == 1u64
+    assert d1.blocks[0u64].text == "{\"a\": 1}\n"
+    d1.press_enter(false, t)
+    assert d1.blocks.len() == 1u64
+    assert d1.blocks[0u64].text == "{\"a\": 1}\n\n"
+    d1.press_enter(false, t)
+    assert d1.blocks.len() == 2u64
+    assert d1.blocks[0u64].text == "{\"a\": 1}"
+    assert d1.blocks[1u64].kind == .Paragraph
+    assert d1.selection.caret == markdown_b.DocPos { block: 1u64, offset: 0u64 }
+    type_chars(mut d1, "# Next", mut t)
+    assert d1.blocks[1u64].kind == .Heading { level: 1u8 }
+    assert d1.blocks[1u64].text == "Next"
+
+    // Auto-indented: Enter #2 strips stray indent on blank line, Enter #3 trims & exits.
+    let d2 = markdown_b.Document.empty()
+    type_chars(mut d2, "```rs", mut t)
+    d2.press_enter(false, t)
+    d2.press_tab(false, t)
+    type_chars(mut d2, "let a = 1", mut t)
+    d2.press_enter(false, t)
+    assert d2.blocks[0u64].text == "  let a = 1\n  "
+    d2.press_enter(false, t)
+    assert d2.blocks.len() == 1u64
+    assert d2.blocks[0u64].text == "  let a = 1\n\n  "
+    d2.press_enter(false, t)
+    assert d2.blocks.len() == 2u64
+    assert d2.blocks[0u64].text == "  let a = 1"
+    assert d2.blocks[1u64].kind == .Paragraph
+
+    // Empty code block: double-Enter exits cleanly with empty text.
+    let d3 = markdown_b.Document.empty()
+    type_chars(mut d3, "```py", mut t)
+    d3.press_enter(false, t)
+    assert d3.blocks[0u64].kind == .CodeBlock { lang: "py" }
+    d3.press_enter(false, t)
+    assert d3.blocks.len() == 1u64
+    assert d3.blocks[0u64].text == "\n"
+    d3.press_enter(false, t)
+    assert d3.blocks.len() == 2u64
+    assert d3.blocks[0u64].text == ""
+    assert d3.blocks[1u64].kind == .Paragraph
+
+    // exit_block_below / exit_block_above push undo and reuse adjacent empty paragraphs.
+    let d4 = markdown_b.Document.from_markdown("```txt\nhi\n```\n")
+    assert !d4.dirty
+    d4.exit_block_below()
+    assert d4.blocks.len() == 2u64
+    assert d4.dirty
+    assert d4.selection.caret == markdown_b.DocPos { block: 1u64, offset: 0u64 }
+    assert d4.undo()
+    assert d4.blocks.len() == 1u64
+
+    d4.exit_block_above()
+    assert d4.blocks.len() == 2u64
+    assert d4.blocks[0u64].kind == .Paragraph
+    assert d4.blocks[1u64].kind == .CodeBlock { lang: "txt" }
+    assert d4.undo()
+    assert d4.blocks.len() == 1u64
+    assert d4.blocks[0u64].kind == .CodeBlock { lang: "txt" }
+
+    // Reuses adjacent empty paragraph without duplicating or dirtying a clean doc.
+    let d5 = markdown_b.Document.empty()
+    d5.blocks.push(markdown_b.Block { kind: .CodeBlock { lang: "" }, text: "x", rev: 2u64 })
+    d5.blocks.push(markdown_b.Block { kind: .Paragraph, text: "", rev: 3u64 })
+    d5.selection = markdown_b.Selection.collapsed(markdown_b.DocPos { block: 1u64, offset: 1u64 })
+    d5.exit_block_below()
+    assert d5.blocks.len() == 3u64
+    assert !d5.dirty
+    assert d5.selection.caret == markdown_b.DocPos { block: 2u64, offset: 0u64 }
+    d5.selection = markdown_b.Selection.collapsed(markdown_b.DocPos { block: 1u64, offset: 0u64 })
+    d5.exit_block_above()
+    assert d5.blocks.len() == 3u64
+    assert !d5.dirty
+    assert d5.selection.caret == markdown_b.DocPos { block: 0u64, offset: 0u64 }
+}

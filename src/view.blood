@@ -1,0 +1,495 @@
+/// Minimalist Omawrite-inspired native UI view for the single-file live Markdown editor.
+namespace markdown_b
+
+priv fn col_bg() -> ui.Color { ui.Color.from_rgb(0x141518u32, 1.0) }
+priv fn col_text() -> ui.Color { ui.Color.from_rgb(0xE8E6E1u32, 1.0) }
+priv fn col_heading() -> ui.Color { ui.Color.from_rgb(0xF5F3EEu32, 1.0) }
+priv fn col_muted() -> ui.Color { ui.Color.from_rgb(0x7A7E8Au32, 1.0) }
+priv fn col_syntax() -> ui.Color { ui.Color.from_rgb(0x5A5F6Eu32, 1.0) }
+priv fn col_accent() -> ui.Color { ui.Color.from_rgb(0x7AA2F7u32, 1.0) }
+priv fn col_sel_bg() -> ui.Color { ui.Color.from_rgb(0x7AA2F7u32, 0.24) }
+priv fn col_code_bg() -> ui.Color { ui.Color.from_rgb(0x1C1E24u32, 1.0) }
+priv fn col_code_border() -> ui.Color { ui.Color.from_rgb(0x2B2E38u32, 1.0) }
+priv fn col_code_text() -> ui.Color { ui.Color.from_rgb(0xD5D9E4u32, 1.0) }
+priv fn col_inline_code_bg() -> ui.Color { ui.Color.from_rgb(0x23262Fu32, 1.0) }
+priv fn col_inline_code_text() -> ui.Color { ui.Color.from_rgb(0xA9C6FFu32, 1.0) }
+priv fn col_quote_text() -> ui.Color { ui.Color.from_rgb(0xB7BCC8u32, 1.0) }
+priv fn col_quote_bar() -> ui.Color { ui.Color.from_rgb(0x7AA2F7u32, 0.55) }
+priv fn col_rule() -> ui.Color { ui.Color.from_rgb(0x2A2D36u32, 1.0) }
+priv fn col_toast_bg() -> ui.Color { ui.Color.from_rgb(0x1F222Au32, 0.94) }
+priv fn col_toast_err() -> ui.Color { ui.Color.from_rgb(0xF7768Eu32, 1.0) }
+priv fn col_modal_bg() -> ui.Color { ui.Color.from_rgb(0x1A1C22u32, 1.0) }
+priv fn col_scrim() -> ui.Color { ui.Color.from_rgb(0x090A0Cu32, 0.62) }
+priv fn col_thumb() -> ui.Color { ui.Color.from_rgb(0xE8E6E1u32, 0.18) }
+
+priv fn inset_left(x: f32) -> ui.Insets {
+    ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 }
+}
+
+priv fn inset_lt(l: f32, t: f32) -> ui.Insets {
+    ui.Insets { left: l, top: t, right: 0.0, bottom: 0.0 }
+}
+
+priv fn segment_style(mut v: ui.View<Msg>, kind: BlockKind, style: InlineStyle, dimmed: bool) -> ui.StyleId {
+    let (pt, face) = run_font(kind, style)
+    let is_code_block = kind is .CodeBlock { .. }
+    let fg = if is_code_block {
+        col_code_text()
+    } else {
+        let base = match kind {
+            .Heading { .. } => col_heading()
+            .Quote => col_quote_text()
+            _ => col_text()
+        }
+        match style {
+            .Syntax => col_syntax()
+            .Code => col_inline_code_text()
+            .Strike => col_muted()
+            _ => if dimmed { col_muted() } else { base }
+        }
+    }
+    let font = ui.Font.sized(pt, face)
+    v.style(ui.Style { color: .Some(fg), font, skip_text_measure: true })
+}
+
+priv fn line_sel_range(doc: Document, bi: u64, vl: VisualLine) -> Option<(u64, u64)> {
+    if doc.selection.is_empty() { return .None }
+    let (lo, hi) = doc.selection.ordered()
+    if bi < lo.block || bi > hi.block { return .None }
+    let s = if bi == lo.block {
+        if lo.offset > vl.end { return .None }
+        if lo.offset > vl.start { lo.offset } else { vl.start }
+    } else {
+        vl.start
+    }
+    let e = if bi == hi.block {
+        if hi.offset < vl.start { return .None }
+        if hi.offset < vl.end { hi.offset } else { vl.end }
+    } else {
+        vl.end
+    }
+    if e < s { return .None }
+    if e == s && bi >= lo.block && bi < hi.block {
+        return .Some((s, e))
+    }
+    if e == s { return .None }
+    .Some((s, e))
+}
+
+priv fn byte_x_in_line(bl: BlockLayout, vl: VisualLine, off: u64) -> f32 {
+    let n = bl.stops.len()
+    if n == 0u64 { return 0.0 }
+    let lo: u64 = 0u64
+    let hi = n
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if bl.stops[mid] <= off { lo = mid } else { hi = mid }
+    }
+    ui.nonneg_f32(bl.xs[lo] - vl.base_x)
+}
+
+priv fn draw_block_chrome(
+    s: AppState,
+    bi: u64,
+    bl: BlockLayout,
+    col_w: f32,
+    mut v: ui.View<Msg>,
+) {
+    let bm = block_metrics(s.doc.blocks[bi].kind, bi)
+    match s.doc.blocks[bi].kind {
+        .CodeBlock { lang } => {
+            let card_h = ui.nonneg_f32(bl.h - bm.top_margin - bm.bottom_margin)
+            let card_st = v.style(ui.Style {
+                bg: .Some(col_code_bg())
+                border: .Some(col_code_border())
+                border_w: 1.0
+                radius: 8.0
+            })
+            v.col("code_pad", ui.Box { w: .Fixed(col_w), h: .Fixed(bl.h), pad: ui.Insets { left: 0.0, top: bm.top_margin, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.stack("code_card", ui.Box { w: .Fixed(col_w), h: .Fixed(card_h), style: card_st }) { mut v =>
+                    if !lang.is_empty() {
+                        let lang_st = v.style(ui.Style {
+                            color: .Some(col_muted())
+                            font: ui.Font.aligned(11.0, ui.FACE_MONO, .Right)
+                            skip_text_measure: true
+                        })
+                        v.row("lang_row", ui.Box { w: .Fill, h: .Fixed(22.0), justify: .End, pad: ui.Insets { left: 12.0, top: 6.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+                            v.text_box("lang", lang, .Fixed(ui.nonneg_f32(col_w - 28.0)), .Fixed(16.0), lang_st)
+                        }
+                    }
+                }
+            }
+        }
+        .Quote => {
+            let bar_h = ui.nonneg_f32(bl.h - bm.top_margin - bm.bottom_margin)
+            let bar_st = v.style(ui.Style { bg: .Some(col_quote_bar()), radius: 1.5 })
+            v.col("qbar_pos", ui.Box { w: .Fixed(col_w), h: .Fixed(bl.h), pad: ui.Insets { left: 2.0, top: bm.top_margin, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.rect("qbar", ui.Box { w: .Fixed(3.0), h: .Fixed(bar_h), style: bar_st })
+            }
+        }
+        .BulletItem => {
+            let dot_st = v.style(ui.Style {
+                color: .Some(col_accent())
+                font: ui.Font.sized(18.0, ui.FACE_BOLD)
+                skip_text_measure: true
+            })
+            v.col("bullet_pos", ui.Box { w: .Fixed(col_w), h: .Fixed(bl.h), pad: inset_lt(6.0, bl.text_y) }) { mut v =>
+                v.text_box("dot", "•", .Fixed(14.0), .Fixed(bl.line_h), dot_st)
+            }
+        }
+        .OrderedItem => {
+            let num = s.doc.ordered_number(bi)
+            let num_st = v.style(ui.Style {
+                color: .Some(col_muted())
+                font: ui.Font { tabular_digits: true, ..ui.Font.sized(15.0, ui.FACE_REGULAR) }
+                skip_text_measure: true
+            })
+            v.col("num_pos", ui.Box { w: .Fixed(col_w), h: .Fixed(bl.h), pad: inset_lt(0.0, bl.text_y + 1.0) }) { mut v =>
+                v.text_box("num", "$num.", .Fixed(24.0), .Fixed(bl.line_h), num_st)
+            }
+        }
+        .TaskItem { done } => {
+            let box_st = if done {
+                v.style(ui.Style { bg: .Some(col_accent()), radius: 4.0 })
+            } else {
+                v.style(ui.Style { border: .Some(col_muted()), border_w: 1.5, radius: 4.0 })
+            }
+            let top = bl.text_y + (bl.line_h - 15.0) * 0.5
+            v.col("chk_pos", ui.Box { w: .Fixed(col_w), h: .Fixed(bl.h), pad: inset_lt(2.0, top) }) { mut v =>
+                v.stack("chk", ui.Box { w: .Fixed(15.0), h: .Fixed(15.0), style: box_st }) { mut v =>
+                    if done {
+                        let mark_st = v.style(ui.Style {
+                            color: .Some(col_bg())
+                            font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center)
+                            skip_text_measure: true
+                        })
+                        v.text_box("mk", "✓", .Fixed(15.0), .Fixed(15.0), mark_st)
+                    }
+                }
+            }
+        }
+        .Rule => {
+            let rule_st = v.style(ui.Style { bg: .Some(col_rule()), radius: 0.5 })
+            let top = bl.text_y + bl.line_h * 0.5
+            v.col("rule_pos", ui.Box { w: .Fixed(col_w), h: .Fixed(bl.h), pad: inset_lt(0.0, top) }) { mut v =>
+                v.rect("hr", ui.Box { w: .Fixed(col_w), h: .Fixed(1.0), style: rule_st })
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn draw_block_lines(
+    s: AppState,
+    bi: u64,
+    bl: BlockLayout,
+    col_w: f32,
+    show_caret: bool,
+    mut v: ui.View<Msg>,
+) {
+    let kind = s.doc.blocks[bi].kind
+    let is_task_done = kind is .TaskItem { done: true }
+    let is_empty_doc = s.doc.blocks.len() == 1u64
+        && s.doc.blocks[0u64].kind is .Paragraph
+        && s.doc.blocks[0u64].text.is_empty()
+        && s.composing_text.is_empty()
+    let caret_li = if show_caret && s.doc.selection.caret.block == bi {
+        visual_line_for_offset(bl, s.doc.selection.caret.offset)
+    } else {
+        bl.lines.len()
+    }
+    let sel_st = v.style(ui.Style { bg: .Some(col_sel_bg()), radius: 2.0 })
+    let code_pill_st = v.style(ui.Style { bg: .Some(col_inline_code_bg()), radius: 4.0 })
+    let strike_st = v.style(ui.Style { bg: .Some(col_muted()) })
+    let caret_st = v.style(ui.Style { bg: .Some(col_accent()), radius: 1.0 })
+    let line_w = ui.nonneg_f32(col_w - bl.text_x)
+
+    v.col("lines", ui.Box { w: .Fixed(col_w), h: .Fixed(bl.h), pad: inset_lt(bl.text_x, bl.text_y) }) { mut v =>
+        let li: u64 = 0u64
+        while li < bl.lines.len() {
+            let vl = bl.lines[li]
+            let is_caret_line = li == caret_li
+            v.stack_ix(li, ui.Box { w: .Fixed(line_w), h: .Fixed(vl.h) }) { mut v =>
+                // 1. Selection highlight
+                if line_sel_range(s.doc, bi, vl) is .Some((sa, sb)) {
+                    let sx0 = byte_x_in_line(bl, vl, sa)
+                    let sx1 = byte_x_in_line(bl, vl, sb)
+                    let sw = if sb == sa { 6.0 } else { ui.nonneg_f32(sx1 - sx0) }
+                    if sw > 0.0 {
+                        v.row("sel", ui.Box { w: .Fill, h: .Fixed(vl.h), pad: inset_left(sx0) }) { mut v =>
+                            v.rect("sb", ui.Box { w: .Fixed(sw), h: .Fixed(vl.h), style: sel_st })
+                        }
+                    }
+                }
+
+                // 2. Inline code pill backgrounds
+                let si: u64 = 0u64
+                while si < vl.segments.len() {
+                    let seg = vl.segments[si]
+                    if seg.style is .Code {
+                        let px = ui.nonneg_f32(seg.x0 - 1.5)
+                        let pw = seg.width + 3.0
+                        let py = 2.0
+                        let ph = ui.nonneg_f32(vl.h - 4.0)
+                        v.row_at("cp", si, ui.Box { w: .Fill, h: .Fixed(vl.h), pad: inset_lt(px, py) }) { mut v =>
+                            v.rect("bg", ui.Box { w: .Fixed(pw), h: .Fixed(ph), style: code_pill_st })
+                        }
+                    }
+                    si += 1u64
+                }
+
+                // 3. Text segments (or subtle empty-document placeholder)
+                if is_empty_doc && bi == 0u64 && li == 0u64 {
+                    let ph_st = v.style(ui.Style {
+                        color: .Some(col_syntax())
+                        font: ui.Font.sized(16.0, ui.FACE_REGULAR)
+                        skip_text_measure: true
+                    })
+                    v.text_box("placeholder", "Start writing...", .Fixed(line_w), .Fixed(vl.h), ph_st)
+                } else {
+                    let ti: u64 = 0u64
+                    while ti < vl.segments.len() {
+                        let seg = vl.segments[ti]
+                        let seg_text = s.doc.blocks[bi].text[seg.start..seg.end]
+                        let st = segment_style(mut v, kind, seg.style, is_task_done)
+                        v.row_at("tx", ti, ui.Box { w: .Fill, h: .Fixed(vl.h), pad: inset_left(seg.x0) }) { mut v =>
+                            v.text_box("t", seg_text, .Fixed(seg.width + 10.0), .Fixed(vl.h), st)
+                        }
+                        if seg.style is .Strike || (is_task_done && !(seg.style is .Syntax)) {
+                            let sy = vl.h * 0.52
+                            v.row_at("st", ti, ui.Box { w: .Fill, h: .Fixed(vl.h), pad: inset_lt(seg.x0, sy) }) { mut v =>
+                                v.rect("ln", ui.Box { w: .Fixed(seg.width), h: .Fixed(1.2), style: strike_st })
+                            }
+                        }
+                        ti += 1u64
+                    }
+                }
+
+                // 4. Active IME composition preview at caret
+                let ime_w: f32 = 0.0
+                if is_caret_line && !s.composing_text.is_empty() {
+                    let cx = byte_x_in_line(bl, vl, s.doc.selection.caret.offset)
+                    let (pt, face) = run_font(kind, .Plain)
+                    ime_w = ui.nonneg_f32(v.measure_text(s.composing_text, ui.Font.sized(pt, face)))
+                    let ime_st = v.style(ui.Style {
+                        color: .Some(col_heading())
+                        font: ui.Font.sized(pt, face)
+                        skip_text_measure: true
+                    })
+                    let ime_bg_st = v.style(ui.Style { bg: .Some(col_bg()) })
+                    let ime_ul_st = v.style(ui.Style { bg: .Some(col_accent()) })
+                    v.row("ime", ui.Box { w: .Fill, h: .Fixed(vl.h), pad: inset_left(cx) }) { mut v =>
+                        v.stack("ib", ui.Box { w: .Fixed(ime_w + 6.0), h: .Fixed(vl.h), style: ime_bg_st }) { mut v =>
+                            v.text_box("it", s.composing_text, .Fixed(ime_w + 6.0), .Fixed(vl.h), ime_st)
+                            v.col("iul_p", ui.Box { w: .Fixed(ime_w), h: .Fixed(vl.h), pad: inset_lt(0.0, ui.nonneg_f32(vl.h - 2.0)) }) { mut v =>
+                                v.rect("iul", ui.Box { w: .Fixed(ime_w), h: .Fixed(1.5), style: ime_ul_st })
+                            }
+                        }
+                    }
+                }
+
+                // 5. Caret bar
+                if is_caret_line && show_caret {
+                    let cx = byte_x_in_line(bl, vl, s.doc.selection.caret.offset) + ime_w
+                    v.row("caret", ui.Box { w: .Fill, h: .Fixed(vl.h), pad: inset_lt(cx, 1.0) }) { mut v =>
+                        v.rect("cb", ui.Box { w: .Fixed(2.0), h: .Fixed(ui.nonneg_f32(vl.h - 2.0)), style: caret_st })
+                    }
+                }
+            }
+            li += 1u64
+        }
+    }
+}
+
+priv fn draw_scrollbar(s: AppState, mut v: ui.View<Msg>) {
+    if s.total_h <= s.viewport_h || s.viewport_h <= 16.0 { return }
+    let ratio = s.viewport_h / s.total_h
+    let thumb_h = std.num.clamp<f32>(s.viewport_h * ratio, 28.0, s.viewport_h - 16.0)
+    let max_scroll = ui.nonneg_f32(s.total_h - s.viewport_h)
+    let frac = if max_scroll > 0.0 { std.num.clamp<f32>(s.scroll_y / max_scroll, 0.0, 1.0) } else { 0.0 }
+    let track_h = ui.nonneg_f32(s.viewport_h - 16.0 - thumb_h)
+    let thumb_y = 8.0 + track_h * frac
+    let thumb_st = v.style(ui.Style { bg: .Some(col_thumb()), radius: 2.0 })
+    v.row("sb_layer", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: thumb_y, right: 6.0, bottom: 0.0 } }) { mut v =>
+        v.rect("thumb", ui.Box { w: .Fixed(4.0), h: .Fixed(thumb_h), style: thumb_st })
+    }
+}
+
+priv fn draw_toast(s: AppState, mut v: ui.View<Msg>) {
+    let .Some(t) = s.toast else { return }
+    let fg = if t.is_error { col_toast_err() } else { col_muted() }
+    let wrap_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(col_toast_bg())
+        border: .Some(col_code_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(fg)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    v.col("toast_layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(20.0), style: wrap_st }) { mut v =>
+        v.row("toast", ui.Box { w: .Hug, h: .Hug, style: pill_st }) { mut v =>
+            v.text("msg", t.text, txt_st)
+        }
+    }
+}
+
+priv fn draw_confirm_modal(s: AppState, mut v: ui.View<Msg>) {
+    if s.confirm_modal is .None { return }
+    let name = s.display_name()
+    let scrim_st = v.style(ui.Style { bg: .Some(col_scrim()), overlay: true, blocks_input: true })
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_modal_bg())
+        border: .Some(col_code_border())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(22.0)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(col_heading())
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(col_muted())
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    let btn_sec_st = v.style(ui.Style {
+        bg: .Some(col_code_bg())
+        hover_bg: .Some(col_inline_code_bg())
+        border: .Some(col_code_border())
+        border_w: 1.0
+        color: .Some(col_text())
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+    let btn_pri_st = v.style(ui.Style {
+        bg: .Some(col_accent())
+        hover_bg: .Some(ui.Color.over_srgb(col_accent(), col_heading(), 0.14))
+        color: .Some(col_bg())
+        radius: 6.0
+        pad: ui.Insets.xy(14.0, 6.0)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    })
+    v.col("confirm_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(360.0), h: .Hug, gap: 14.0, style: card_st }) { mut v =>
+            v.text("title", "Save changes to \"$name\"?", title_st)
+            v.text("body", "Your changes will be lost if you don't save them.", sub_st)
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                v.button_styled("discard", "Don't Save", btn_sec_st, .ConfirmDiscard)
+                v.button_styled("cancel", "Cancel", btn_sec_st, .ConfirmCancel)
+                v.button_styled("save", "Save", btn_pri_st, .ConfirmSave)
+            }
+        }
+    }
+}
+
+/// Draws the entire minimalist Markdown editor window.
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(col_bg()) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        if s.confirm_modal is .None {
+            v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
+            v.key(.Char { ch: 'S' }, ui.Mods { cmd: true }, .Save)
+            v.key(.Char { ch: 's' }, ui.Mods { cmd: true, shift: true }, .SaveAs)
+            v.key(.Char { ch: 'S' }, ui.Mods { cmd: true, shift: true }, .SaveAs)
+            v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Open)
+            v.key(.Char { ch: 'O' }, ui.Mods { cmd: true }, .Open)
+            v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .NewDoc)
+            v.key(.Char { ch: 'N' }, ui.Mods { cmd: true }, .NewDoc)
+            v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .RequestClose)
+            v.key(.Char { ch: 'W' }, ui.Mods { cmd: true }, .RequestClose)
+        } else {
+            v.key(.Enter, ui.Mods {}, .ConfirmSave)
+            v.key(.Escape, ui.Mods {}, .ConfirmCancel)
+            v.key(.Char { ch: 'd' }, ui.Mods { cmd: true }, .ConfirmDiscard)
+            v.key(.Char { ch: 'D' }, ui.Mods { cmd: true }, .ConfirmDiscard)
+        }
+
+        let (col_left, col_w) = s.col_metrics()
+        let show_caret = s.window_focused && s.editor_focused && s.caret_visible && s.confirm_modal is .None
+
+        let first: u64 = 0u64
+        let end: u64 = 0u64
+        let n_lay = s.layouts.len()
+        let vis_lo = s.scroll_y - 120.0
+        let vis_hi = s.scroll_y + s.viewport_h + 120.0
+        if n_lay > 0u64 {
+            while first < n_lay && s.layouts[first].y + s.layouts[first].h < vis_lo {
+                first += 1u64
+            }
+            end = first
+            while end < n_lay && s.layouts[end].y <= vis_hi {
+                end += 1u64
+            }
+        }
+        let top_y = if first < n_lay { s.layouts[first].y - s.scroll_y } else { PAGE_TOP_PAD - s.scroll_y }
+        let list_at = ui.ListAt {
+            first, end, anchor: first, top: top_y, sticky: .None, count: s.doc.blocks.len()
+        }
+
+        v.stack("editor", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.list("doc", ui.Box { w: .Fill, h: .Fill }, list_at) { mut v =>
+                let bi = first
+                while bi < end && bi < s.doc.blocks.len() && bi < s.layouts.len() {
+                    let bl = s.layouts[bi]
+                    v.row_ix(bi, ui.Box { w: .Fill, h: .Fixed(bl.h), pad: inset_left(col_left) }) { mut v =>
+                        v.stack("blk", ui.Box { w: .Fixed(col_w), h: .Fixed(bl.h) }) { mut v =>
+                            draw_block_chrome(s, bi, bl, col_w, mut v)
+                            draw_block_lines(s, bi, bl, col_w, show_caret, mut v)
+                        }
+                    }
+                    bi += 1u64
+                }
+            }
+            draw_scrollbar(s, mut v)
+        }
+        v.on_input { move e =>
+            if s.confirm_modal is .Some(_) {
+                return .Pass
+            }
+            match move e.kind {
+                .Down { button, clicks } => {
+                    if button is .Left {
+                        .Send(.PointerDown { x: e.x, y: e.y, clicks, shift: e.mods.shift, rect_w: e.rect.w, rect_h: e.rect.h })
+                    } else {
+                        .Pass
+                    }
+                }
+                .Move => {
+                    let (cl, _) = col_metrics_for(if e.rect.w > 0.0 { e.rect.w } else { s.viewport_w })
+                    let over_chk = is_task_checkbox_hit(s.doc, s.layouts, e.x - cl, e.y + s.scroll_y) is .Some(_)
+                    if s.dragging || over_chk != s.hover_checkbox {
+                        .Send(.PointerMove { x: e.x, y: e.y, rect_w: e.rect.w })
+                    } else {
+                        .Pass
+                    }
+                }
+                .Up { button } => {
+                    if button is .Left && s.dragging { .Send(.PointerUp) } else { .Pass }
+                }
+                .Wheel { dy, precise, .. } => {
+                    .Send(.Wheel { dy, precise })
+                }
+                .Key { key, repeat } => {
+                    if is_window_shortcut_key(key, e.mods) {
+                        .Pass
+                    } else {
+                        .Send(.Key { key, mods: e.mods, repeat })
+                    }
+                }
+                .Text { text } => .Send(.Text { text: move text })
+                .Composing { text, caret } => .Send(.Composing { text: move text, caret })
+                .Focus => .Send(.EditorFocus)
+                .Blur => .Send(.EditorBlur)
+                _ => .Pass
+            }
+        }
+
+        draw_toast(s, mut v)
+        draw_confirm_modal(s, mut v)
+    }
+}

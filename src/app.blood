@@ -1,0 +1,822 @@
+/// Application state, single-file I/O, clipboard, shortcuts, and event controller.
+namespace markdown_b
+
+pub const EDITOR_ID: ui.Id = ui.key("root").child("editor")
+
+@derive(Copy, Eq, Show)
+pub enum PendingAction {
+    Close
+    Open
+    NewDoc
+}
+
+pub struct Toast {
+    pub text: str
+    pub is_error: bool
+    pub seq: u64
+}
+
+pub enum Msg {
+    Key { key: ui.KeyIn, mods: ui.Mods, repeat: bool }
+    Text { text: str }
+    Composing { text: str, caret: u64 }
+    PointerDown { x: f32, y: f32, clicks: u32, shift: bool, rect_w: f32, rect_h: f32 }
+    PointerMove { x: f32, y: f32, rect_w: f32 }
+    PointerUp
+    Wheel { dy: f32, precise: bool }
+    EditorFocus
+    EditorBlur
+    Save
+    SaveAs
+    Open
+    NewDoc
+    RequestClose
+    ConfirmSave
+    ConfirmDiscard
+    ConfirmCancel
+    Blink
+    ClearToast { seq: u64 }
+    WindowChanged { info: ui.WindowInfo }
+}
+
+pub struct AppState {
+    pub doc: Document
+    pub layouts: Vec<BlockLayout>
+    pub total_h: f32
+    pub file_path: Option<str>
+    pub scroll_y: f32
+    pub viewport_w: f32
+    pub viewport_h: f32
+    pub host_handle: u64
+    pub window_focused: bool
+    pub editor_focused: bool
+    pub initial_focused: bool
+    pub caret_visible: bool
+    pub dragging: bool
+    pub drag_mode: u8
+    pub drag_origin: Selection
+    pub preferred_x: Option<f32>
+    pub composing_text: str
+    pub composing_caret: u64
+    pub confirm_modal: Option<PendingAction>
+    pub toast: Option<Toast>
+    pub toast_seq: u64
+    pub local_clipboard: str
+    pub hover_checkbox: bool
+    pub applied_cursor: ui.PointerCursor
+    pub applied_ime: ui.ImeCursor
+}
+
+pub fn col_metrics_for(viewport_w: f32) -> (f32, f32) {
+    let side_pad: f32 = if viewport_w >= 640.0 { 48.0 } else { 24.0 }
+    let avail = ui.nonneg_f32(viewport_w - side_pad * 2.0)
+    let col_w = if avail > MAX_COL_W { MAX_COL_W } else if avail < 200.0 { 200.0 } else { avail }
+    let left = ui.nonneg_f32((viewport_w - col_w) * 0.5)
+    (left, col_w)
+}
+
+pub fn AppState.col_metrics(s: AppState) -> (f32, f32) {
+    col_metrics_for(s.viewport_w)
+}
+
+pub fn AppState.new() -> AppState {
+    AppState {
+        doc: Document.empty()
+        layouts: []
+        total_h: PAGE_TOP_PAD + 26.0 + 10.0 + PAGE_BOTTOM_PAD
+        file_path: .None
+        scroll_y: 0.0
+        viewport_w: 860.0
+        viewport_h: 660.0
+        host_handle: 0u64
+        window_focused: true
+        editor_focused: true
+        initial_focused: false
+        caret_visible: true
+        dragging: false
+        drag_mode: 0u8
+        drag_origin: Selection.collapsed(DocPos { block: 0u64, offset: 0u64 })
+        preferred_x: .None
+        composing_text: ""
+        composing_caret: 0u64
+        confirm_modal: .None
+        toast: .None
+        toast_seq: 0u64
+        local_clipboard: ""
+        hover_checkbox: false
+        applied_cursor: .Default
+        applied_ime: ui.ImeCursor.inactive()
+    }
+}
+
+pub fn AppState.display_name(s: AppState) -> str {
+    match s.file_path {
+        .Some(p) => try { std.path.file_name(p)? } catch { std.NotFound {} => p.clone() }
+        .None => "Untitled.md"
+    }
+}
+
+pub fn AppState.window_title(s: AppState) -> str {
+    let name = s.display_name()
+    if s.doc.dirty { "$name •" } else { name }
+}
+
+/// Computes the native IME cursor snapshot so macOS routes dead keys and accents through NSTextInputClient.
+pub fn AppState.ime_cursor(s: AppState) -> ui.ImeCursor {
+    if !s.window_focused || !s.editor_focused || s.confirm_modal is .Some(_) || s.layouts.is_empty() {
+        return ui.ImeCursor.inactive()
+    }
+    let (col_left, _) = s.col_metrics()
+    let (cx, cy, lh) = caret_rect(s.layouts, s.doc.selection.caret)
+    let win_x = col_left + cx
+    let win_y = ui.nonneg_f32(cy - s.scroll_y)
+    let b = s.doc.selection.caret.block
+    let tb: [u8] = s.doc.blocks[b].text
+    let (lo_pos, hi_pos) = s.doc.selection.ordered()
+    let lo_off = if lo_pos.block == b { lo_pos.offset } else { 0u64 }
+    let hi_off = if hi_pos.block == b { hi_pos.offset } else { tb.len() }
+    let u16_lo = ui.edit_utf16(tb, 0u64, tb.len(), lo_off)
+    let u16_hi = ui.edit_utf16(tb, 0u64, tb.len(), hi_off)
+    ui.ImeCursor.at(ui.Rect.new(win_x, win_y, 2.0, lh), u16_lo, u16_hi)
+}
+
+/// Sends updated IME cursor state directly to the live native host when it changes.
+pub fn AppState.sync_ime(mut s: AppState) needs { ui.WindowHost } {
+    if s.host_handle == 0u64 { return }
+    let want = s.ime_cursor()
+    if want != s.applied_ime {
+        let one: [ui.ImeCursor; 1] = [want]
+        if ui.WindowHost.set_ime_cursor(s.host_handle, one) == 1u64 {
+            s.applied_ime = want
+        }
+    }
+}
+
+pub fn AppState.relayout(mut s: AppState) needs { ui.WindowHost } {
+    let (_, col_w) = s.col_metrics()
+    s.total_h = sync_layouts(s.doc, mut s.layouts, col_w, s.host_handle)
+    let max_scroll = ui.nonneg_f32(s.total_h - s.viewport_h)
+    s.scroll_y = std.num.clamp<f32>(s.scroll_y, 0.0, max_scroll)
+}
+
+priv fn show_toast(mut s: AppState, text: str, is_error: bool, mut cmds: ui.Cmds<Msg>) {
+    s.toast_seq += 1u64
+    let seq = s.toast_seq
+    s.toast = .Some(Toast { text: text.clone(), is_error, seq })
+    let ms: i64 = if is_error { 3000i64 } else { 1500i64 }
+    cmds.after(std.time.millis(ms), .ClearToast { seq })
+}
+
+priv fn ensure_md_extension(path: str) -> str {
+    let name = try { std.path.file_name(path)? } catch { std.NotFound {} => path.clone() }
+    if name.contains(".") { path.clone() } else { "$path.md" }
+}
+
+priv fn parent_dir_opt(path: Option<str>) -> Option<str> {
+    let .Some(p) = path else { return .None }
+    try { Option<str>.Some(std.path.parent(p)?) } catch { std.NotFound {} => .None }
+}
+
+/// Loads `path` at startup. Missing paths stay open as an empty buffer bound to `path`.
+pub fn AppState.open_initial_path(mut s: AppState, path: str) needs { std.sys.Fs, ui.WindowHost } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        s.doc = Document.empty()
+        s.file_path = .Some(path.clone())
+        s.layouts.clear()
+        s.scroll_y = 0.0
+        s.relayout()
+        return
+    }
+    let loaded = try {
+        Option<str>.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    match move loaded {
+        .Some(text) => {
+            s.doc = Document.from_markdown(text)
+            s.file_path = .Some(path.clone())
+            s.layouts.clear()
+            s.scroll_y = 0.0
+            s.composing_text = ""
+            s.composing_caret = 0u64
+            s.relayout()
+        }
+        .None => {
+            s.doc = Document.empty()
+            s.file_path = .None
+            s.toast_seq += 1u64
+            s.toast = .Some(Toast { text: "Could not open file", is_error: true, seq: s.toast_seq })
+            s.relayout()
+        }
+    }
+}
+
+priv fn save_document(mut s: AppState, force_dialog: bool, mut cmds: ui.Cmds<Msg>) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    let target_opt: Option<str> = if !force_dialog && s.file_path is .Some(p) {
+        .Some(p.clone())
+    } else {
+        let default_name = s.display_name()
+        let dir = parent_dir_opt(s.file_path)
+        let opts = ui.desktop.SaveFileOptions {
+            title: .Some("Save Markdown")
+            prompt: .None
+            directory: move dir
+            default_name: .Some(move default_name)
+            allowed_extensions: ["md"]
+        }
+        let picked = try {
+            ui.desktop.save_file(opts)?
+        } catch {
+            ui.desktop.Error.Unsupported
+            | ui.desktop.Error.InvalidUrl { .. }
+            | ui.desktop.Error.InvalidInput { .. }
+            | ui.desktop.Error.Failed { .. } => {
+                show_toast(mut s, "Save dialog unavailable", true, mut cmds)
+                return false
+            }
+        }
+        match move picked {
+            .Some(raw) => .Some(ensure_md_extension(raw))
+            .None => .None
+        }
+    }
+    let .Some(target) = move target_opt else { return false }
+    let md = s.doc.to_markdown()
+    let ok = try {
+        std.sys.write_text(target, md)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        show_toast(mut s, "Could not save file", true, mut cmds)
+        return false
+    }
+    s.file_path = .Some(move target)
+    s.doc.dirty = false
+    show_toast(mut s, "Saved", false, mut cmds)
+    true
+}
+
+priv fn open_document_dialog(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost } {
+    let dir = parent_dir_opt(s.file_path)
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Open Markdown")
+        prompt: .None
+        directory: move dir
+        can_choose_files: true
+        can_choose_directories: false
+        allows_multiple: false
+        allowed_extensions: ["md", "markdown", "txt"]
+    }
+    let picked = try {
+        ui.desktop.open_files(opts)?
+    } catch {
+        ui.desktop.Error.Unsupported
+        | ui.desktop.Error.InvalidUrl { .. }
+        | ui.desktop.Error.InvalidInput { .. }
+        | ui.desktop.Error.Failed { .. } => {
+            show_toast(mut s, "Open dialog unavailable", true, mut cmds)
+            return
+        }
+    }
+    let .Some(paths) = move picked else { return }
+    if paths.is_empty() { return }
+    let path = paths[0u64].clone()
+    let loaded = try {
+        Option<str>.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    match move loaded {
+        .Some(text) => {
+            s.doc = Document.from_markdown(text)
+            s.file_path = .Some(move path)
+            s.layouts.clear()
+            s.scroll_y = 0.0
+            s.composing_text = ""
+            s.composing_caret = 0u64
+            s.preferred_x = .None
+            s.dragging = false
+            s.relayout()
+            cmds.focus(EDITOR_ID)
+        }
+        .None => {
+            show_toast(mut s, "Could not read file", true, mut cmds)
+        }
+    }
+}
+
+priv fn reset_to_new_doc(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    s.doc = Document.empty()
+    s.file_path = .None
+    s.layouts.clear()
+    s.scroll_y = 0.0
+    s.composing_text = ""
+    s.composing_caret = 0u64
+    s.preferred_x = .None
+    s.dragging = false
+    s.relayout()
+    cmds.focus(EDITOR_ID)
+}
+
+priv fn run_pending_action(mut s: AppState, action: PendingAction, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost } {
+    match action {
+        .Close => cmds.quit()
+        .Open => open_document_dialog(mut s, mut cmds)
+        .NewDoc => reset_to_new_doc(mut s, mut cmds)
+    }
+}
+
+priv fn lower_ascii(ch: u32) -> u32 {
+    if ch >= 'A' && ch <= 'Z' { ch + 32u32 } else { ch }
+}
+
+priv fn is_window_shortcut_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !mods.cmd || mods.opt || mods.ctrl { return false }
+    match key {
+        .Char { ch } => {
+            let c = lower_ascii(ch)
+            c == 's' || c == 'o' || c == 'n' || c == 'w' || c == 'q'
+        }
+        _ => false
+    }
+}
+
+priv fn write_clipboard(mut s: AppState, text: str) needs { ui.WindowHost } {
+    s.local_clipboard = text.clone()
+    if s.host_handle != 0u64 {
+        let _ = ui.engine.host_clipboard_write(s.host_handle, text)
+    }
+}
+
+priv fn read_clipboard(s: AppState) -> str needs { ui.WindowHost } {
+    if s.host_handle != 0u64 {
+        match ui.engine.host_clipboard_read(s.host_handle) {
+            .Some(t) => t
+            .None => ""
+        }
+    } else {
+        s.local_clipboard.clone()
+    }
+}
+
+priv fn after_doc_edit(mut s: AppState) needs { ui.WindowHost } {
+    s.caret_visible = true
+    s.relayout()
+    ensure_caret_visible(s.layouts, s.doc.selection.caret, s.viewport_h, s.total_h, mut s.scroll_y)
+}
+
+priv fn is_fenced_block(kind: BlockKind) -> bool {
+    kind is .CodeBlock { .. } || kind is .Rule
+}
+
+priv fn handle_key(mut s: AppState, key: ui.KeyIn, mods: ui.Mods, repeat: bool) needs { ui.WindowHost } {
+    if s.confirm_modal is .Some(_) { return }
+    let now_ns = ui.WindowHost.now_ns()
+
+    // Inline formatting shortcuts: Cmd+B, Cmd+I, Cmd+E
+    if mods.cmd && !mods.opt && !mods.ctrl && !mods.shift {
+        if key is .Char { ch } {
+            let c = lower_ascii(ch)
+            if c == 'b' {
+                s.doc.wrap_inline("**", now_ns)
+                s.preferred_x = .None
+                after_doc_edit(mut s)
+                return
+            }
+            if c == 'i' {
+                s.doc.wrap_inline("*", now_ns)
+                s.preferred_x = .None
+                after_doc_edit(mut s)
+                return
+            }
+            if c == 'e' {
+                s.doc.wrap_inline("`", now_ns)
+                s.preferred_x = .None
+                after_doc_edit(mut s)
+                return
+            }
+        }
+    }
+
+    match ui.edit_key(key, mods) {
+        .SelectAll => {
+            s.doc.select_all()
+            s.preferred_x = .None
+            s.caret_visible = true
+            return
+        }
+        .Copy => {
+            let text = s.doc.selected_text()
+            if !text.is_empty() { write_clipboard(mut s, text) }
+            return
+        }
+        .Cut => {
+            let text = s.doc.selected_text()
+            if !text.is_empty() {
+                write_clipboard(mut s, text)
+                s.doc.press_backspace(.Grapheme, now_ns)
+                s.preferred_x = .None
+                after_doc_edit(mut s)
+            }
+            return
+        }
+        .Paste => {
+            let text = read_clipboard(s)
+            if !text.is_empty() {
+                s.doc.paste_text(text, now_ns)
+                s.preferred_x = .None
+                after_doc_edit(mut s)
+            }
+            return
+        }
+        .Undo => {
+            if s.doc.undo() {
+                s.preferred_x = .None
+                after_doc_edit(mut s)
+            }
+            return
+        }
+        .Redo => {
+            if s.doc.redo() {
+                s.preferred_x = .None
+                after_doc_edit(mut s)
+            }
+            return
+        }
+        .Move { unit, right, extend } => {
+            let b = s.doc.selection.caret.block
+            let off = s.doc.selection.caret.offset
+            if !extend && s.doc.selection.is_empty() && !(unit is .Line) && b < s.doc.blocks.len() && is_fenced_block(s.doc.blocks[b].kind) {
+                if right && b + 1u64 == s.doc.blocks.len() && off >= s.doc.blocks[b].text.len() {
+                    s.doc.exit_block_below()
+                    s.preferred_x = .None
+                    after_doc_edit(mut s)
+                    return
+                }
+                if !right && !repeat && b == 0u64 && off == 0u64 {
+                    s.doc.exit_block_above()
+                    s.preferred_x = .None
+                    after_doc_edit(mut s)
+                    return
+                }
+            }
+            if unit is .Line && !(s.layouts.is_empty()) {
+                let target = line_edge(s.layouts, s.doc.selection.caret, right)
+                s.doc.selection = Selection {
+                    anchor: if extend { s.doc.selection.anchor } else { target }
+                    caret: target
+                }
+            } else {
+                s.doc.move_horizontal(if right { .Right } else { .Left }, extend, unit)
+            }
+            s.preferred_x = .None
+            after_doc_edit(mut s)
+            return
+        }
+        .Delete { unit, right } => {
+            if right {
+                s.doc.press_delete(unit is .Word, now_ns)
+            } else {
+                s.doc.press_backspace(unit, now_ns)
+            }
+            s.preferred_x = .None
+            after_doc_edit(mut s)
+            return
+        }
+        .Pass => ()
+    }
+
+    match key {
+        .Space => {
+            if !mods.cmd && !mods.ctrl {
+                s.doc.insert_text(" ", now_ns)
+                s.preferred_x = .None
+                after_doc_edit(mut s)
+            }
+        }
+        .Enter => {
+            s.doc.press_enter(mods.shift || mods.cmd, now_ns)
+            s.preferred_x = .None
+            after_doc_edit(mut s)
+        }
+        .Tab => {
+            s.doc.press_tab(mods.shift, now_ns)
+            s.preferred_x = .None
+            after_doc_edit(mut s)
+        }
+        .Up | .Down => {
+            let down = key is .Down
+            if mods.cmd {
+                let target = if down {
+                    let last = s.doc.blocks.len() - 1u64
+                    DocPos { block: last, offset: s.doc.blocks[last].text.len() }
+                } else {
+                    DocPos { block: 0u64, offset: 0u64 }
+                }
+                s.doc.selection = Selection {
+                    anchor: if mods.shift { s.doc.selection.anchor } else { target }
+                    caret: target
+                }
+                s.preferred_x = .None
+            } else {
+                let cur = s.doc.selection.caret
+                let b = cur.block
+                let exited = false
+                if !mods.shift && b < s.doc.blocks.len() && b < s.layouts.len() && is_fenced_block(s.doc.blocks[b].kind) {
+                    let bl = s.layouts[b]
+                    let li = visual_line_for_offset(bl, cur.offset)
+                    if down && li + 1u64 >= bl.lines.len() && b + 1u64 == s.doc.blocks.len() {
+                        s.doc.exit_block_below()
+                        s.preferred_x = .None
+                        exited = true
+                    } else if !down && !repeat && li == 0u64 && b == 0u64 {
+                        s.doc.exit_block_above()
+                        s.preferred_x = .None
+                        exited = true
+                    }
+                }
+                if !exited {
+                    let px = match s.preferred_x {
+                        .Some(x) => x
+                        .None => {
+                            let (cx, _, _) = caret_rect(s.layouts, s.doc.selection.caret)
+                            s.preferred_x = .Some(cx)
+                            cx
+                        }
+                    }
+                    let next_p = move_vertical(s.doc, s.layouts, s.doc.selection.caret, down, px)
+                    s.doc.selection = Selection {
+                        anchor: if mods.shift { s.doc.selection.anchor } else { next_p }
+                        caret: next_p
+                    }
+                }
+            }
+            after_doc_edit(mut s)
+        }
+        .Escape => {
+            if !mods.cmd && !mods.opt && !mods.ctrl && !mods.shift {
+                if !s.doc.selection.is_empty() {
+                    s.doc.selection = Selection.collapsed(s.doc.selection.caret)
+                    s.preferred_x = .None
+                    s.caret_visible = true
+                } else if s.doc.selection.caret.block < s.doc.blocks.len() && is_fenced_block(s.doc.blocks[s.doc.selection.caret.block].kind) {
+                    s.doc.exit_block_below()
+                    s.preferred_x = .None
+                    after_doc_edit(mut s)
+                }
+            }
+        }
+        .PageUp | .PageDown => {
+            let step = ui.nonneg_f32(s.viewport_h - 64.0)
+            let dir: f32 = if key is .PageDown { step } else { -step }
+            let max_scroll = ui.nonneg_f32(s.total_h - s.viewport_h)
+            s.scroll_y = std.num.clamp<f32>(s.scroll_y + dir, 0.0, max_scroll)
+            s.caret_visible = true
+        }
+        _ => ()
+    }
+}
+
+/// Declarative single-window shell configuration for `ui.app.Runner`.
+pub fn shell_app(s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(860.0, 660.0)
+            min: .Some(ui.app.Size.new(420.0, 320.0))
+            close: .Ask
+        }
+        theme: ui.tokens.Theme.Dark
+        capacity: 1024u64
+    }
+    sh.window_with(ui.app.MAIN, s.window_title(), spec)
+    sh.on_close(.RequestClose)
+    sh.on_change { info => .WindowChanged { info } }
+    if s.window_focused && s.editor_focused && s.confirm_modal is .None {
+        sh.every("caret_blink", std.time.millis(530), .Blink)
+    }
+}
+
+/// Processes every editor, pointer, wheel, timer, and file-lifecycle message.
+pub fn update_app(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host, ui.WindowHost } {
+    match move msg {
+        .WindowChanged { info } => {
+            let size_changed = info.w != s.viewport_w || info.h != s.viewport_h
+            if info.w > 0.0 { s.viewport_w = info.w }
+            if info.h > 0.0 { s.viewport_h = info.h }
+            s.window_focused = info.focused
+            if !s.initial_focused {
+                s.initial_focused = true
+                cmds.focus(EDITOR_ID)
+            }
+            if size_changed || s.layouts.is_empty() {
+                s.relayout()
+            }
+        }
+        .Key { key, mods, repeat } => {
+            handle_key(mut s, key, mods, repeat)
+        }
+        .Text { text } => {
+            if s.confirm_modal is .Some(_) { return }
+            s.composing_text = ""
+            s.composing_caret = 0u64
+            let now_ns = ui.WindowHost.now_ns()
+            s.doc.insert_text(text, now_ns)
+            s.preferred_x = .None
+            after_doc_edit(mut s)
+        }
+        .Composing { text, caret } => {
+            if s.confirm_modal is .Some(_) { return }
+            s.composing_text = move text
+            s.composing_caret = caret
+            s.caret_visible = true
+        }
+        .PointerDown { x, y, clicks, shift, rect_w, rect_h } => {
+            if s.confirm_modal is .Some(_) { return }
+            if rect_w > 0.0 { s.viewport_w = rect_w }
+            if rect_h > 0.0 { s.viewport_h = rect_h }
+            s.composing_text = ""
+            s.composing_caret = 0u64
+            let (col_left, _) = s.col_metrics()
+            let col_x = x - col_left
+            let doc_y = y + s.scroll_y
+            s.editor_focused = true
+            s.caret_visible = true
+            s.preferred_x = .None
+            let handled_outside = false
+            if !shift && clicks == 1u32 && !(s.layouts.is_empty()) && !(s.doc.blocks.is_empty()) {
+                let last_b = s.layouts.len() - 1u64
+                if last_b < s.doc.blocks.len() && is_fenced_block(s.doc.blocks[last_b].kind) {
+                    let last_bm = block_metrics(s.doc.blocks[last_b].kind, last_b)
+                    let card_bottom = s.layouts[last_b].y + s.layouts[last_b].h - last_bm.bottom_margin
+                    if doc_y > card_bottom {
+                        s.doc.selection = Selection.collapsed(DocPos { block: last_b, offset: s.doc.blocks[last_b].text.len() })
+                        s.doc.exit_block_below()
+                        s.drag_mode = 1u8
+                        s.drag_origin = s.doc.selection
+                        s.dragging = true
+                        after_doc_edit(mut s)
+                        handled_outside = true
+                    }
+                }
+                if !handled_outside && is_fenced_block(s.doc.blocks[0u64].kind) && doc_y < s.layouts[0u64].y {
+                    s.doc.selection = Selection.collapsed(DocPos { block: 0u64, offset: 0u64 })
+                    s.doc.exit_block_above()
+                    s.drag_mode = 1u8
+                    s.drag_origin = s.doc.selection
+                    s.dragging = true
+                    after_doc_edit(mut s)
+                    handled_outside = true
+                }
+            }
+            if !handled_outside {
+                match hit_test(s.doc, s.layouts, col_x, doc_y) {
+                    .TaskCheckbox { block } => {
+                        s.doc.toggle_task(block)
+                        s.dragging = false
+                        s.relayout()
+                    }
+                    .Pos { pos } => {
+                        let mode: u8 = if clicks >= 3u32 { 3u8 } else if clicks == 2u32 { 2u8 } else { 1u8 }
+                        let sel = if shift {
+                            Selection { anchor: s.doc.selection.anchor, caret: pos }
+                        } else if mode == 3u8 {
+                            Selection {
+                                anchor: DocPos { block: pos.block, offset: 0u64 }
+                                caret: DocPos { block: pos.block, offset: s.doc.blocks[pos.block].text.len() }
+                            }
+                        } else if mode == 2u8 {
+                            s.doc.word_at(pos)
+                        } else {
+                            Selection.collapsed(pos)
+                        }
+                        s.doc.selection = sel
+                        s.drag_mode = mode
+                        s.drag_origin = sel
+                        s.dragging = true
+                        s.relayout()
+                    }
+                }
+            }
+        }
+        .PointerMove { x, y, rect_w } => {
+            if rect_w > 0.0 { s.viewport_w = rect_w }
+            let (col_left, _) = s.col_metrics()
+            let col_x = x - col_left
+            let doc_y = y + s.scroll_y
+            s.hover_checkbox = is_task_checkbox_hit(s.doc, s.layouts, col_x, doc_y) is .Some(_)
+            if !s.dragging { return }
+            match hit_test(s.doc, s.layouts, col_x, doc_y) {
+                .TaskCheckbox { block } => {
+                    let pos = DocPos { block, offset: 0u64 }
+                    s.doc.selection = Selection { anchor: s.drag_origin.anchor, caret: pos }
+                }
+                .Pos { pos } => {
+                    if s.drag_mode == 3u8 {
+                        if DocPos.lt(pos, s.drag_origin.anchor) {
+                            s.doc.selection = Selection {
+                                anchor: DocPos { block: s.drag_origin.caret.block, offset: s.doc.blocks[s.drag_origin.caret.block].text.len() }
+                                caret: DocPos { block: pos.block, offset: 0u64 }
+                            }
+                        } else {
+                            s.doc.selection = Selection {
+                                anchor: DocPos { block: s.drag_origin.anchor.block, offset: 0u64 }
+                                caret: DocPos { block: pos.block, offset: s.doc.blocks[pos.block].text.len() }
+                            }
+                        }
+                    } else if s.drag_mode == 2u8 {
+                        let w = s.doc.word_at(pos)
+                        let (lo_o, hi_o) = s.drag_origin.ordered()
+                        if DocPos.lt(w.anchor, lo_o) {
+                            s.doc.selection = Selection { anchor: hi_o, caret: w.anchor }
+                        } else if DocPos.lt(hi_o, w.caret) {
+                            s.doc.selection = Selection { anchor: lo_o, caret: w.caret }
+                        } else {
+                            s.doc.selection = s.drag_origin
+                        }
+                    } else {
+                        s.doc.selection = Selection { anchor: s.drag_origin.anchor, caret: pos }
+                    }
+                }
+            }
+            s.relayout()
+        }
+        .PointerUp => {
+            s.dragging = false
+        }
+        .Wheel { dy, precise } => {
+            let delta = if precise { dy } else { dy * 28.0 }
+            let max_scroll = ui.nonneg_f32(s.total_h - s.viewport_h)
+            s.scroll_y = std.num.clamp<f32>(s.scroll_y + delta, 0.0, max_scroll)
+        }
+        .EditorFocus => {
+            s.editor_focused = true
+            s.caret_visible = true
+        }
+        .EditorBlur => {
+            s.editor_focused = false
+            s.dragging = false
+            s.composing_text = ""
+            s.composing_caret = 0u64
+        }
+        .Save => {
+            let _ = save_document(mut s, false, mut cmds)
+        }
+        .SaveAs => {
+            let _ = save_document(mut s, true, mut cmds)
+        }
+        .Open => {
+            if s.doc.dirty {
+                s.confirm_modal = .Some(.Open)
+            } else {
+                open_document_dialog(mut s, mut cmds)
+            }
+        }
+        .NewDoc => {
+            if s.doc.dirty {
+                s.confirm_modal = .Some(.NewDoc)
+            } else {
+                reset_to_new_doc(mut s, mut cmds)
+            }
+        }
+        .RequestClose => {
+            if s.doc.dirty {
+                s.confirm_modal = .Some(.Close)
+            } else {
+                cmds.quit()
+            }
+        }
+        .ConfirmSave => {
+            let .Some(action) = s.confirm_modal else { return }
+            if save_document(mut s, false, mut cmds) {
+                s.confirm_modal = .None
+                run_pending_action(mut s, action, mut cmds)
+            }
+        }
+        .ConfirmDiscard => {
+            let .Some(action) = s.confirm_modal else { return }
+            s.confirm_modal = .None
+            run_pending_action(mut s, action, mut cmds)
+        }
+        .ConfirmCancel => {
+            s.confirm_modal = .None
+            cmds.focus(EDITOR_ID)
+        }
+        .Blink => {
+            if s.window_focused && s.editor_focused && s.confirm_modal is .None {
+                s.caret_visible = !s.caret_visible
+            }
+        }
+        .ClearToast { seq } => {
+            if s.toast is .Some(t) && t.seq == seq {
+                s.toast = .None
+            }
+        }
+    }
+    s.sync_ime()
+}

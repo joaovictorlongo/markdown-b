@@ -1,4 +1,41 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#9333ea"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">MB</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tileGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#22252F"/>
+      <stop offset="100%" stop-color="#13151A"/>
+    </linearGradient>
+    <linearGradient id="sheetGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F7F5F0"/>
+      <stop offset="100%" stop-color="#EAE6DD"/>
+    </linearGradient>
+    <filter id="sheetShadow" x="-15%" y="-10%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+  <!-- macOS rounded app tile -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#tileGrad)"/>
+  <rect x="102" y="102" width="820" height="820" rx="183" fill="none" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="4"/>
+
+  <!-- Minimalist folded document sheet -->
+  <g filter="url(#sheetShadow)">
+    <path d="M326 236 H614 L732 354 V754 A34 34 0 0 1 698 788 H326 A34 34 0 0 1 292 754 V270 A34 34 0 0 1 326 236 Z" fill="url(#sheetGrad)"/>
+  </g>
+  <!-- Folded top-right corner -->
+  <path d="M614 236 V324 A30 30 0 0 0 644 354 H732 Z" fill="#D5D1C8"/>
+
+  <!-- Minimalist Markdown # mark -->
+  <g stroke="#5A8DEE" stroke-width="18" stroke-linecap="round">
+    <line x1="372" y1="436" x2="360" y2="512"/>
+    <line x1="408" y1="436" x2="396" y2="512"/>
+    <line x1="348" y1="460" x2="420" y2="460"/>
+    <line x1="342" y1="490" x2="414" y2="490"/>
+  </g>
+
+  <!-- Heading line beside # -->
+  <rect x="454" y="458" width="194" height="32" rx="16" fill="#232732"/>
+
+  <!-- Body text lines -->
+  <rect x="352" y="566" width="316" height="22" rx="11" fill="#8C92A0"/>
+  <rect x="352" y="622" width="276" height="22" rx="11" fill="#A2A7B3"/>
+  <rect x="352" y="678" width="196" height="22" rx="11" fill="#B4B8C2"/>
 </svg>
